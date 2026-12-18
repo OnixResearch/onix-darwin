@@ -1,0 +1,18 @@
+[package]
+name = "onix-ios-launch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-ios-launch"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

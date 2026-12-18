@@ -1,0 +1,25 @@
+[package]
+name = "onix-darwin-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-darwin-ctl"
+path = "src/bin/onix_darwin_ctl.rs"
+
+[[bin]]
+name = "onix-apple-vault"
+path = "src/bin/onix_apple_vault.rs"
+
+[dependencies]
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+plist.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

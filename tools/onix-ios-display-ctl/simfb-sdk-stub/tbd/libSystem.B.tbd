@@ -1,0 +1,85 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios-simulator ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1359.40.3
+compatibility-version: 1.0.0
+exports:
+  - targets:         [ arm64-ios-simulator ]
+    symbols:
+      - __Block_copy
+      - __Block_object_assign
+      - __Block_object_dispose
+      - __Block_release
+      - __NSConcreteGlobalBlock
+      - __NSConcreteStackBlock
+      - ___error
+      - ___stack_chk_fail
+      - ___stack_chk_guard
+      - ___stderrp
+      - __dispatch_main_q
+      - __dispatch_source_type_timer
+      - _accept
+      - _atof
+      - _atoi
+      - _atol
+      - _bind
+      - _bzero
+      - _clock_gettime
+      - _close
+      - _dispatch_after
+      - _dispatch_async
+      - _dispatch_async_f
+      - _dispatch_get_global_queue
+      - _dispatch_once
+      - _dispatch_queue_create
+      - _dispatch_release
+      - _dispatch_resume
+      - _dispatch_retain
+      - _dispatch_source_create
+      - _dispatch_source_set_event_handler
+      - _dispatch_source_set_timer
+      - _dispatch_time
+      - _fflush
+      - _fprintf
+      - _free
+      - _ftruncate
+      - _fwrite
+      - _getenv
+      - _getpid
+      - _getprogname
+      - _listen
+      - _lround
+      - _mach_absolute_time
+      - _mach_timebase_info
+      - _memcmp
+      - _memcpy
+      - _memmove
+      - _memset
+      - _mmap
+      - _munmap
+      - _open
+      - _os_unfair_lock_lock
+      - _os_unfair_lock_unlock
+      - _pthread_cond_broadcast
+      - _pthread_cond_timedwait
+      - _pthread_create
+      - _pthread_detach
+      - _pthread_mutex_lock
+      - _pthread_mutex_unlock
+      - _read
+      - _rename
+      - _snprintf
+      - _socket
+      - _strchr
+      - _strcmp
+      - _strdup
+      - _strerror
+      - _strlen
+      - _strstr
+      - _strtod
+      - _strtol
+      - _unlink
+      - _usleep
+      - _write
+...

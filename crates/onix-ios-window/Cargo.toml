@@ -1,0 +1,20 @@
+[package]
+name = "onix-ios-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-ios-window"
+path = "src/main.rs"
+
+[dependencies]
+flate2.workspace = true
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+serde.workspace = true
+serde_json.workspace = true
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true

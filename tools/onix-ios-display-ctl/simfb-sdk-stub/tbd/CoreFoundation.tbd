@@ -1,0 +1,41 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios-simulator ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+current-version: 5027.1.8
+compatibility-version: 150.0.0
+exports:
+  - targets:         [ arm64-ios-simulator ]
+    symbols:
+      - _CFArrayAppendValue
+      - _CFArrayCreate
+      - _CFArrayCreateMutable
+      - _CFArrayGetCount
+      - _CFArrayGetTypeID
+      - _CFArrayGetValueAtIndex
+      - _CFBooleanGetTypeID
+      - _CFBooleanGetValue
+      - _CFDictionaryGetTypeID
+      - _CFDictionaryGetValue
+      - _CFEqual
+      - _CFGetTypeID
+      - _CFNumberGetTypeID
+      - _CFNumberGetValue
+      - _CFPropertyListCreateWithStream
+      - _CFReadStreamClose
+      - _CFReadStreamCreateWithFile
+      - _CFReadStreamOpen
+      - _CFRelease
+      - _CFRetain
+      - _CFStringCreateCopy
+      - _CFStringCreateWithCString
+      - _CFStringCreateWithFormat
+      - _CFStringGetCString
+      - _CFStringGetTypeID
+      - _CFURLCreateFromFileSystemRepresentation
+      - __CFRuntimeCreateInstance
+      - __CFRuntimeRegisterClass
+      - ___CFConstantStringClassReference
+      - _kCFNull
+      - _kCFTypeArrayCallBacks
+...

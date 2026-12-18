@@ -1,0 +1,22 @@
+[package]
+name = "onix-surface-bridges"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-xnulinux-surface-bridge"
+path = "src/bin/onix_xnulinux_surface_bridge.rs"
+
+[[bin]]
+name = "onix-vphone-surface-bridge"
+path = "src/bin/onix_vphone_surface_bridge.rs"
+
+[dependencies]
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

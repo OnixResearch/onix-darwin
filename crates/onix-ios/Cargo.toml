@@ -1,0 +1,24 @@
+[package]
+name = "onix-ios"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-ios"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+plist.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+{
+  "schema": "onixos-darwin-vm-boot-proof-v1",
+  "machine": "bad-ios-lab",
+  "guest_os": "ios",
+  "qemu_machine": "vresearch",
+  "support": {
+    "row_id": "onixos-darwin-vm-boot-proof",
+    "scope": "darwin-tcg-vm-boot-proof",
+    "admitted": true,
+    "deploy_supported": true,
+    "activation_supported": false,
+    "physical_supported": true
+  },
+  "qemu_argv": [
+    "qemu-system-aarch64",
+    "-accel",
+    "tcg",
+    "-M",
+    "vresearch,pvg=reims",
+    "-bootkc",
+    "/nix/store/forbidden-bootkc"
+  ],
+  "non_claims": []
+}

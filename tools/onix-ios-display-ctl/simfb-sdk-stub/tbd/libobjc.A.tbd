@@ -1,0 +1,23 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios-simulator ]
+install-name:    '/usr/lib/libobjc.A.dylib'
+current-version: 228.0.0
+compatibility-version: 1.0.0
+exports:
+  - targets:         [ arm64-ios-simulator ]
+    symbols:
+      - _class_addMethod
+      - _class_getInstanceMethod
+      - _class_getInstanceVariable
+      - _ivar_getOffset
+      - _method_getImplementation
+      - _method_getTypeEncoding
+      - _method_setImplementation
+      - _objc_allocateClassPair
+      - _objc_getClass
+      - _objc_msgSend
+      - _objc_registerClassPair
+      - _object_getClassName
+      - _sel_registerName
+...

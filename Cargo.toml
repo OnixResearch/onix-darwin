@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/onix-darwin-core",
+    "crates/onix-ios-window-wl",
+    "crates/onix-ios-display-ctl",
+    "crates/onix-ios-snapshot",
+    "crates/onix-ios-scene-mux",
+    "crates/onix-iosd",
+    "crates/onix-ios-hw-bridge",
+    "crates/onix-ios-mcp",
+    "crates/onix-ios-catalog",
+    "crates/onix-ios-direct-exec",
+    "crates/onix-surface-bridges",
+    "crates/onix-x86sim-bridge",
+    "crates/onix-darwin-ctl",
+    "crates/onix-ios-launch",
+    "crates/onix-ios",
+    "crates/onix-ios-window",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+base64 = "0.22"
+flate2 = "1"
+libc = "0.2"
+plist = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+zune-jpeg = "0.4"
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

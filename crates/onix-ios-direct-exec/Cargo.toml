@@ -1,0 +1,24 @@
+[package]
+name = "onix-ios-direct-exec"
+version = "0.4.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-ios-direct-exec"
+path = "src/main.rs"
+
+[[bin]]
+name = "onix-ios-direct-surface"
+path = "src/bin/direct_surface.rs"
+
+[dependencies]
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+plist.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

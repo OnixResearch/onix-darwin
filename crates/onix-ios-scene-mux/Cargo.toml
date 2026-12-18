@@ -1,0 +1,20 @@
+[package]
+name = "onix-ios-scene-mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-ios-scene-mux"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+plist.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

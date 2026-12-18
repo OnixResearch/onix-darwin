@@ -1,0 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#pragma once
+#include <stdint.h>
+#ifndef NULL
+#define NULL ((void *)0)
+#endif

@@ -1,0 +1,16 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios-simulator ]
+install-name:    '/System/Library/Frameworks/IOSurface.framework/IOSurface'
+current-version: 1.0.0
+compatibility-version: 1.0.0
+exports:
+  - targets:         [ arm64-ios-simulator ]
+    symbols:
+      - _IOSurfaceGetBaseAddress
+      - _IOSurfaceGetBytesPerRow
+      - _IOSurfaceGetHeight
+      - _IOSurfaceGetWidth
+      - _IOSurfaceLock
+      - _IOSurfaceUnlock
+...

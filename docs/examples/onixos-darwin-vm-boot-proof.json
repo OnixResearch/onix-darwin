@@ -1,0 +1,36 @@
+{
+  "schema": "onixos-darwin-vm-boot-proof-v1",
+  "machine": "puredarwin-lab",
+  "guest_os": "puredarwin",
+  "qemu_machine": "vresearch",
+  "support": {
+    "row_id": "onixos-darwin-vm-boot-proof",
+    "scope": "darwin-tcg-vm-boot-proof",
+    "admitted": true,
+    "deploy_supported": false,
+    "activation_supported": false,
+    "physical_supported": false
+  },
+  "qemu_argv": [
+    "qemu-system-aarch64",
+    "-accel",
+    "tcg",
+    "-M",
+    "vresearch,pvg=off",
+    "-m",
+    "4096M",
+    "-smp",
+    "2",
+    "-args",
+    "rd=md0 serial=3 -v -noprogress wdt=-1",
+    "-nographic",
+    "-serial",
+    "mon:stdio"
+  ],
+  "non_claims": [
+    "qemu-sptm runs pure software TCG emulation; no physical Apple Silicon hardware or SEP attestation claim",
+    "PAC is disabled in qemu-sptm TCG and AppleImage4 ignition deadlock is patched in memory",
+    "Apple IPSW firmware, SPTM, TXM, kernelcaches, and root disks are operator-supplied; OnixOS never ships or caches Apple binaries",
+    "darwin_vm verification proofs do not authorize production deployment or physical readiness"
+  ]
+}

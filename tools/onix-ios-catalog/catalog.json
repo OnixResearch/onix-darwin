@@ -1,0 +1,329 @@
+{
+  "schema": "onix-ios-catalog-v1",
+  "license": "Apache-2.0",
+  "version": "1.0.0",
+  "description": "Curated catalog of open-source SwiftUI/UIKit iPadOS and iOS applications for OnixOS (metadata only; zero Apple binaries).",
+  "apps": [
+    {
+      "id": "netnewswire",
+      "name": "NetNewsWire",
+      "bundle_id": "com.ranchero.NetNewsWire.iOS",
+      "repo": "https://github.com/Ranchero-Software/NetNewsWire",
+      "license": "MIT",
+      "category": "news",
+      "summary": "Fast, native open-source RSS, Atom, and JSON Feed reader built for iPadOS and iOS.",
+      "build_method": "xcode-project",
+      "scheme": "NetNewsWire-iOS",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "rss",
+        "atom",
+        "feed",
+        "reader",
+        "news",
+        "ipad",
+        "uikit"
+      ]
+    },
+    {
+      "id": "icecubes",
+      "name": "Ice Cubes",
+      "bundle_id": "com.thomasricouard.IceCubesApp",
+      "repo": "https://github.com/Dimillian/IceCubesApp",
+      "license": "GPL-3.0-only",
+      "category": "social",
+      "summary": "Open-source SwiftUI Mastodon and Fediverse client with multi-column iPad support.",
+      "build_method": "xcode-project",
+      "scheme": "IceCubesApp",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "mastodon",
+        "fediverse",
+        "activitypub",
+        "social",
+        "swiftui",
+        "ipad"
+      ]
+    },
+    {
+      "id": "swiftfin",
+      "name": "Swiftfin",
+      "bundle_id": "org.jellyfin.swiftfin",
+      "repo": "https://github.com/jellyfin/Swiftfin",
+      "license": "MPL-2.0",
+      "category": "media",
+      "summary": "Native SwiftUI Jellyfin media player for streaming self-hosted movies, TV, and music.",
+      "build_method": "xcode-project",
+      "scheme": "Swiftfin iOS",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "jellyfin",
+        "media",
+        "video",
+        "streaming",
+        "player",
+        "swiftui"
+      ]
+    },
+    {
+      "id": "wikipedia",
+      "name": "Wikipedia",
+      "bundle_id": "org.wikimedia.wikipedia",
+      "repo": "https://github.com/wikimedia/wikipedia-ios",
+      "license": "MIT",
+      "category": "reference",
+      "summary": "Official open-source Wikimedia iOS/iPadOS encyclopedia reader with offline saved lists.",
+      "build_method": "xcode-project",
+      "scheme": "Wikipedia",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "wikipedia",
+        "wiki",
+        "encyclopedia",
+        "reference",
+        "reading",
+        "offline"
+      ]
+    },
+    {
+      "id": "element-x",
+      "name": "Element X",
+      "bundle_id": "io.element.elementx",
+      "repo": "https://github.com/element-hq/element-x-ios",
+      "license": "Apache-2.0",
+      "category": "messaging",
+      "summary": "Next-generation SwiftUI Matrix messenger powered by the Rust Matrix SDK with sliding sync.",
+      "build_method": "xcode-project",
+      "scheme": "ElementX",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "matrix",
+        "chat",
+        "messaging",
+        "e2ee",
+        "swiftui",
+        "federated"
+      ]
+    },
+    {
+      "id": "signal",
+      "name": "Signal",
+      "bundle_id": "org.whispersystems.signal",
+      "repo": "https://github.com/signalapp/Signal-iOS",
+      "license": "AGPL-3.0-only",
+      "category": "messaging",
+      "summary": "Private end-to-end encrypted messenger and voice/video calling client for iOS.",
+      "build_method": "xcode-project",
+      "scheme": "Signal",
+      "ipad_native": false,
+      "stage_manager": false,
+      "tags": [
+        "signal",
+        "chat",
+        "messaging",
+        "privacy",
+        "e2ee",
+        "encrypted"
+      ]
+    },
+    {
+      "id": "firefox-ios",
+      "name": "Firefox for iOS",
+      "bundle_id": "org.mozilla.ios.Firefox",
+      "repo": "https://github.com/mozilla-mobile/firefox-ios",
+      "license": "MPL-2.0",
+      "category": "browser",
+      "summary": "Mozilla Firefox open-source web browser with tracking protection, tab sync, and iPad split layout.",
+      "build_method": "xcode-project",
+      "scheme": "Firefox",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "browser",
+        "web",
+        "mozilla",
+        "privacy",
+        "tabs",
+        "ipad"
+      ]
+    },
+    {
+      "id": "bitwarden",
+      "name": "Bitwarden",
+      "bundle_id": "com.8bit.bitwarden",
+      "repo": "https://github.com/bitwarden/ios",
+      "license": "GPL-3.0-only",
+      "category": "security",
+      "summary": "Native Swift open-source password manager and passkey vault with self-hosting support.",
+      "build_method": "xcode-project",
+      "scheme": "Bitwarden",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "password",
+        "vault",
+        "security",
+        "passkeys",
+        "totp",
+        "swiftui"
+      ]
+    },
+    {
+      "id": "a-shell",
+      "name": "a-Shell",
+      "bundle_id": "AsheKube.app.a-Shell",
+      "repo": "https://github.com/holzschu/a-shell",
+      "license": "BSD-3-Clause",
+      "category": "developer",
+      "summary": "Local Unix terminal emulator for iPadOS/iOS bundling Python, Lua, TeX, Vim, and WebAssembly tools.",
+      "build_method": "xcode-project",
+      "scheme": "a-Shell",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "terminal",
+        "shell",
+        "unix",
+        "python",
+        "cli",
+        "developer",
+        "ipad"
+      ]
+    },
+    {
+      "id": "ish",
+      "name": "iSH Shell",
+      "bundle_id": "app.ish.iSH",
+      "repo": "https://github.com/ish-app/ish",
+      "license": "GPL-3.0-only",
+      "category": "developer",
+      "summary": "Usermode Linux shell environment running Alpine Linux inside iPadOS and iOS.",
+      "build_method": "xcode-project",
+      "scheme": "iSH",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "linux",
+        "alpine",
+        "shell",
+        "terminal",
+        "developer",
+        "ipad"
+      ]
+    },
+    {
+      "id": "utm",
+      "name": "UTM",
+      "bundle_id": "com.utmapp.UTM",
+      "repo": "https://github.com/utmapp/UTM",
+      "license": "Apache-2.0",
+      "category": "virtualization",
+      "summary": "Open-source QEMU-based virtual machine host and system emulator for iPadOS and iOS.",
+      "build_method": "release-zip",
+      "scheme": "UTM-iOS",
+      "asset_pattern": "*UTM*.ipa",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "vm",
+        "qemu",
+        "virtualization",
+        "emulator",
+        "linux",
+        "ipad"
+      ]
+    },
+    {
+      "id": "runestone",
+      "name": "Runestone",
+      "bundle_id": "dk.simonbs.Runestone",
+      "repo": "https://github.com/simonbs/Runestone",
+      "license": "MIT",
+      "category": "productivity",
+      "summary": "High-performance plain-text and code editor with Tree-sitter syntax highlighting for iPadOS.",
+      "build_method": "swift-spm",
+      "scheme": "Runestone",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "editor",
+        "code",
+        "text",
+        "markdown",
+        "notes",
+        "tree-sitter",
+        "ipad"
+      ]
+    },
+    {
+      "id": "delta",
+      "name": "Delta",
+      "bundle_id": "com.rileytestut.Delta",
+      "repo": "https://github.com/rileytestut/Delta",
+      "license": "AGPL-3.0-only",
+      "category": "gaming",
+      "summary": "Open-source multi-system retro game console emulator with native controller and iPad support.",
+      "build_method": "xcode-project",
+      "scheme": "Delta",
+      "ipad_native": true,
+      "stage_manager": true,
+      "tags": [
+        "emulator",
+        "retro",
+        "gaming",
+        "gamepad",
+        "controller",
+        "ipad"
+      ]
+    },
+    {
+      "id": "organic-maps",
+      "name": "Organic Maps",
+      "bundle_id": "app.organicmaps",
+      "repo": "https://github.com/organicmaps/organicmaps",
+      "license": "Apache-2.0",
+      "category": "navigation",
+      "summary": "Privacy-focused offline OpenStreetMap maps and turn-by-turn navigation app.",
+      "build_method": "xcode-project",
+      "scheme": "OMaps",
+      "ipad_native": true,
+      "stage_manager": false,
+      "tags": [
+        "maps",
+        "osm",
+        "offline",
+        "navigation",
+        "gps",
+        "privacy"
+      ]
+    },
+    {
+      "id": "swift-hello-ipad",
+      "name": "Swift Hello iPad",
+      "bundle_id": "dev.onixos.swifthelloipad",
+      "repo": "https://github.com/OnixResearch/onix-darwin",
+      "license": "Apache-2.0",
+      "category": "demo",
+      "summary": "Built-in minimal SwiftUI iPadOS demo template generated locally for zero-dependency onix-ios build-app verification.",
+      "build_method": "swift-spm",
+      "scheme": "SwiftHelloiPad",
+      "ipad_native": true,
+      "stage_manager": true,
+      "builtin_template": true,
+      "tags": [
+        "demo",
+        "template",
+        "starter",
+        "swiftui",
+        "ipad",
+        "stage-manager",
+        "builtin"
+      ]
+    }
+  ]
+}

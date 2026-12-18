@@ -1,0 +1,24 @@
+[package]
+name = "onix-x86sim-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onix-x86sim-surface-bridge"
+path = "src/bin/onix_x86sim_surface_bridge.rs"
+
+[[bin]]
+name = "onix-x86sim-web-kiosk"
+path = "src/bin/onix_x86sim_web_kiosk.rs"
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+libc.workspace = true
+onix-darwin-core = { path = "../onix-darwin-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
