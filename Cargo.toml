@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/onix-darwin-aspen-lease",
     "crates/onix-darwin-core",
     "crates/onix-ios-window-wl",
     "crates/onix-ios-display-ctl",

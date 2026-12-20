@@ -1,0 +1,13 @@
+[package]
+name = "onix-darwin-aspen-lease"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "iPhone Apple Secure Enclave (Face ID) onix.mesh.lease.v1 signer & aspen_quorum_auth 128-byte attestation bridge"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
