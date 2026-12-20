@@ -874,4 +874,87 @@ mod tests {
             QuorumDecisionCode::QuorumNotMet
         );
     }
+
+    #[test]
+    fn golden_host_tag_matches_onix_mesh_aspen_bit_for_bit() {
+        assert_eq!(DOMAIN_ASPEN_HOST_TAG_V1, "onix.mesh.aspen.host-tag.v1");
+        let tag = host_tag_from_hostname("britton-mac-pro").expect("valid host tag");
+        assert_eq!(tag, 0x5a5f_3593_4d5c_a9fd);
+        assert_eq!(format!("{tag:#018x}"), "0x5a5f35934d5ca9fd");
+        assert_eq!(
+            host_tag_from_hostname("   "),
+            Err(QuorumWireError::EmptyHostname)
+        );
+    }
+
+    #[test]
+    fn hardening_rejects_disabled_biometric_prompt_and_mismatched_custody_policy() {
+        let req = smoke_lease_request();
+        let params = LeaseApprovalParams::for_request_host(
+            &req,
+            ActionTier::LeaseApproval,
+            1_760_000_000,
+            300,
+            3_600,
+            7,
+            6,
+        )
+        .unwrap();
+
+        // 1. Key spec with requires_biometric_prompt == false MUST fail closed before signing.
+        let mut no_prompt_spec =
+            AppleSecureEnclaveKeySpec::iphone_face_id_primary("dev.onix.mesh.lease.no-prompt");
+        no_prompt_spec.requires_biometric_prompt = false;
+        assert!(!no_prompt_spec.is_valid_secure_enclave_spec());
+        let no_prompt_signer = SoftwareSecureEnclaveSigner::new(
+            [0x88; 32],
+            no_prompt_spec,
+            BiometricGateState::Verified,
+        );
+        assert_eq!(
+            approve_and_build_quorum_bundle(&no_prompt_signer, &req, &params),
+            Err(LeaseBridgeError::InvalidKeySpec)
+        );
+        assert_eq!(no_prompt_signer.sign_invocations(), 0);
+
+        // 2. Signer returning a downgraded custody_policy MUST fail post-sign attestation check.
+        struct DowngradingSigner {
+            inner: SoftwareSecureEnclaveSigner,
+        }
+        impl SecureEnclaveLeaseSigner for DowngradingSigner {
+            fn key_spec(&self) -> &AppleSecureEnclaveKeySpec {
+                self.inner.key_spec()
+            }
+            fn public_key_fingerprint(&self) -> Blake3Digest {
+                self.inner.public_key_fingerprint()
+            }
+            fn sign_digest(
+                &self,
+                signing_digest: &[u8; 32],
+                _custody_policy: BiometricCustodyPolicy,
+                prompt_reason: &str,
+            ) -> Result<HardwareSignatureAttestation, LeaseBridgeError> {
+                self.inner.sign_digest(
+                    signing_digest,
+                    BiometricCustodyPolicy::UserPresence,
+                    prompt_reason,
+                )
+            }
+            fn verify_attestation(
+                &self,
+                signing_digest: &[u8; 32],
+                attestation: &HardwareSignatureAttestation,
+            ) -> bool {
+                self.inner.verify_attestation(signing_digest, attestation)
+            }
+        }
+
+        let downgrading = DowngradingSigner {
+            inner: SoftwareSecureEnclaveSigner::iphone_se_for_ci([0x99; 32]),
+        };
+        assert_eq!(
+            approve_and_build_quorum_bundle(&downgrading, &req, &params),
+            Err(LeaseBridgeError::InvalidHardwareAttestation)
+        );
+    }
 }

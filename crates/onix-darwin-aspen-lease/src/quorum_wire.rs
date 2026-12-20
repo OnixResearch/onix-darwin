@@ -32,8 +32,9 @@ pub const ASPEN_QUORUM_MAX_TTL_SECS: u64 = 86_400;
 /// Maximum number of signature slots encoded in `[88..120)`.
 pub const ASPEN_QUORUM_MAX_SLOTS: usize = 4;
 
-/// Domain-separation context for deriving 64-bit host binding tags.
-pub const DOMAIN_ASPEN_HOST_TAG_V1: &str = "onix.mesh.aspen.host.tag.v1";
+/// Domain-separation context for deriving 64-bit host binding tags
+/// (exact wire match with `onix-mesh-aspen::DOMAIN_HOST_TAG_V1`).
+pub const DOMAIN_ASPEN_HOST_TAG_V1: &str = "onix.mesh.aspen.host-tag.v1";
 
 /// Action tier enforced by `aspen_quorum_auth.nssa`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -153,6 +153,7 @@ impl AppleSecureEnclaveKeySpec {
             && self.key_size_bits == 256
             && self.sec_access_control_flag == self.access_control.sec_access_control_flag()
             && self.sec_key_algorithm == self.signing_algorithm.sec_key_algorithm()
+            && self.requires_biometric_prompt
     }
 }
 
@@ -563,6 +564,7 @@ pub fn approve_and_build_quorum_bundle<S: SecureEnclaveLeaseSigner>(
 
     if !primary_attestation.biometric_verified
         || primary_attestation.shard_id != primary_shard
+        || primary_attestation.custody_policy != key_spec.access_control
         || primary_attestation.signing_domain_digest != request_identity.domain_digest
         || !signer.verify_attestation(&signing_digest, &primary_attestation)
     {
