@@ -1,0 +1,4 @@
+module COnixMeshFFI {
+    header "onix_mesh_ffi.h"
+    export *
+}

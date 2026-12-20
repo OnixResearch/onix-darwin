@@ -14,6 +14,7 @@ path = "src/bin/onix_apple_vault.rs"
 
 [dependencies]
 libc.workspace = true
+onix-darwin-aspen-lease = { path = "../onix-darwin-aspen-lease" }
 onix-darwin-core = { path = "../onix-darwin-core" }
 plist.workspace = true
 serde.workspace = true

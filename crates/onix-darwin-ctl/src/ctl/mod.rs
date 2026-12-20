@@ -2,6 +2,7 @@
 
 //! Unified Apache-2.0 `DeviceBackend` control plane and MCP server for `onix-darwin-ctl`.
 
+pub mod aspen_lease;
 pub mod cli;
 pub mod codec;
 pub mod mcp;
@@ -328,7 +329,11 @@ pub fn shlex_quote(s: &str) -> String {
         return "''".to_string();
     }
     let safe = s.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'_')
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'_'
+            )
     });
     if safe {
         s.to_string()

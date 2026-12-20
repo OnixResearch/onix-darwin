@@ -298,6 +298,7 @@ name = "onix-darwin-ctl"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "onix-darwin-aspen-lease",
  "onix-darwin-core",
  "plist",
  "serde",

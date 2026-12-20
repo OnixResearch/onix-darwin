@@ -7,6 +7,7 @@ use std::env;
 use serde_json::{Value, json};
 
 use crate::VERSION;
+use crate::ctl::aspen_lease::cmd_aspen_lease;
 use crate::ctl::mcp::serve_stdio;
 use crate::ctl::registry::{build_backend, discover_devices, select_backend};
 use crate::ctl::remote_mac::RemoteMacBackend;
@@ -15,13 +16,13 @@ use crate::ctl::{BACKEND_NAMES, BackendError, BackendOptions, DeviceBackend};
 
 const TOP_HELP: &str = "\
 usage: onix-darwin-ctl [-h] [--version]
-                       {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,mcp-serve}
+                       {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,aspen-lease,mcp-serve}
                        ...
 
 Unified Apache-2.0 DeviceBackend control plane and MCP server for onix-darwin
 
 positional arguments:
-  {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,mcp-serve}
+  {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,aspen-lease,mcp-serve}
     devices             Auto-discover available backends on current host/arch/sockets
     select              Deterministically select a backend (`auto` or explicit)
     capabilities        Print structured capability matrix for a backend
@@ -30,6 +31,7 @@ positional arguments:
     input               Inject tap, swipe, text, or key input
     check-tcc           Query macOS TCC permissions via remote-mac onix-ios-window-host
     vault-inspect       Inspect BYO Apple asset vault, manifest, or IPA
+    aspen-lease         Apple Secure Enclave onix.mesh.lease.v1 & aspen_quorum_auth bridge
     mcp-serve           Run stdio JSON-RPC 2.0 MCP server exposing unified backend tools
 
 options:
@@ -304,15 +306,15 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         let (flag, inline) = split_flag_value(&args[i]);
         match flag {
             "-h" | "--help" => {
-                println!(
-                    "usage: onix-darwin-ctl capabilities [-h] --backend BACKEND [--json]"
-                );
+                println!("usage: onix-darwin-ctl capabilities [-h] --backend BACKEND [--json]");
                 return 0;
             }
             "--backend" => match next_value(args, &mut i, inline, "--backend") {
                 Ok(v) if is_valid_backend_choice(&v) => backend_arg = Some(v),
                 Ok(v) => {
-                    eprintln!("onix-darwin-ctl capabilities: error: invalid --backend choice: '{v}'");
+                    eprintln!(
+                        "onix-darwin-ctl capabilities: error: invalid --backend choice: '{v}'"
+                    );
                     return 2;
                 }
                 Err(e) => {
@@ -337,7 +339,9 @@ fn cmd_capabilities(args: &[String]) -> i32 {
     }
 
     let Some(req) = backend_arg else {
-        eprintln!("onix-darwin-ctl capabilities: error: the following arguments are required: --backend");
+        eprintln!(
+            "onix-darwin-ctl capabilities: error: the following arguments are required: --backend"
+        );
         return 2;
     };
 
@@ -485,7 +489,9 @@ fn cmd_apps_launch(args: &[String]) -> i32 {
             "--backend" => match next_value(args, &mut i, inline, "--backend") {
                 Ok(v) if is_valid_backend_choice(&v) => backend_arg = Some(v),
                 Ok(v) => {
-                    eprintln!("onix-darwin-ctl apps launch: error: invalid --backend choice: '{v}'");
+                    eprintln!(
+                        "onix-darwin-ctl apps launch: error: invalid --backend choice: '{v}'"
+                    );
                     return 2;
                 }
                 Err(e) => {
@@ -519,7 +525,9 @@ fn cmd_apps_launch(args: &[String]) -> i32 {
                 match parse_endpoint_flag(flag, inline, args, &mut i, &mut opts) {
                     Ok(true) => {}
                     Ok(false) => {
-                        eprintln!("onix-darwin-ctl apps launch: error: unrecognized argument: {flag}");
+                        eprintln!(
+                            "onix-darwin-ctl apps launch: error: unrecognized argument: {flag}"
+                        );
                         return 2;
                     }
                     Err(e) => {
@@ -672,7 +680,9 @@ fn cmd_screenshot(args: &[String]) -> i32 {
             emit(
                 &res,
                 as_json,
-                Some(&[format!("Saved {w}x{h} {f} screenshot to {p} ({bytes} bytes)")]),
+                Some(&[format!(
+                    "Saved {w}x{h} {f} screenshot to {p} ({bytes} bytes)"
+                )]),
             )
         }
         Err(exc) => emit_backend_error(&exc, as_json),
@@ -729,18 +739,20 @@ fn cmd_input_tap(args: &[String]) -> i32 {
                     return 2;
                 }
             },
-            "--x" => match next_value(args, &mut i, inline, "--x")
-                .and_then(|v| v.parse::<f64>().map_err(|_| format!("invalid float: '{v}'")))
-            {
+            "--x" => match next_value(args, &mut i, inline, "--x").and_then(|v| {
+                v.parse::<f64>()
+                    .map_err(|_| format!("invalid float: '{v}'"))
+            }) {
                 Ok(v) => x = Some(v),
                 Err(e) => {
                     eprintln!("onix-darwin-ctl input tap: error: {e}");
                     return 2;
                 }
             },
-            "--y" => match next_value(args, &mut i, inline, "--y")
-                .and_then(|v| v.parse::<f64>().map_err(|_| format!("invalid float: '{v}'")))
-            {
+            "--y" => match next_value(args, &mut i, inline, "--y").and_then(|v| {
+                v.parse::<f64>()
+                    .map_err(|_| format!("invalid float: '{v}'"))
+            }) {
                 Ok(v) => y = Some(v),
                 Err(e) => {
                     eprintln!("onix-darwin-ctl input tap: error: {e}");
@@ -822,7 +834,9 @@ fn cmd_input_swipe(args: &[String]) -> i32 {
             "--backend" => match next_value(args, &mut i, inline, "--backend") {
                 Ok(v) if is_valid_backend_choice(&v) => backend_arg = Some(v),
                 Ok(v) => {
-                    eprintln!("onix-darwin-ctl input swipe: error: invalid --backend choice: '{v}'");
+                    eprintln!(
+                        "onix-darwin-ctl input swipe: error: invalid --backend choice: '{v}'"
+                    );
                     return 2;
                 }
                 Err(e) => {
@@ -831,8 +845,10 @@ fn cmd_input_swipe(args: &[String]) -> i32 {
                 }
             },
             "--x1" | "--y1" | "--x2" | "--y2" => {
-                let parsed = next_value(args, &mut i, inline, flag)
-                    .and_then(|v| v.parse::<f64>().map_err(|_| format!("invalid float: '{v}'")));
+                let parsed = next_value(args, &mut i, inline, flag).and_then(|v| {
+                    v.parse::<f64>()
+                        .map_err(|_| format!("invalid float: '{v}'"))
+                });
                 match parsed {
                     Ok(v) => match flag {
                         "--x1" => x1 = Some(v),
@@ -958,7 +974,9 @@ fn cmd_input_text(args: &[String]) -> i32 {
                 match parse_endpoint_flag(flag, inline, args, &mut i, &mut opts) {
                     Ok(true) => {}
                     Ok(false) => {
-                        eprintln!("onix-darwin-ctl input text: error: unrecognized argument: {flag}");
+                        eprintln!(
+                            "onix-darwin-ctl input text: error: unrecognized argument: {flag}"
+                        );
                         return 2;
                     }
                     Err(e) => {
@@ -1071,7 +1089,9 @@ fn cmd_input_key(args: &[String]) -> i32 {
                 match parse_endpoint_flag(flag, inline, args, &mut i, &mut opts) {
                     Ok(true) => {}
                     Ok(false) => {
-                        eprintln!("onix-darwin-ctl input key: error: unrecognized argument: {flag}");
+                        eprintln!(
+                            "onix-darwin-ctl input key: error: unrecognized argument: {flag}"
+                        );
                         return 2;
                     }
                     Err(e) => {
@@ -1297,6 +1317,7 @@ pub fn run(args: &[String]) -> i32 {
         "input" => cmd_input(&args[1..]),
         "check-tcc" => cmd_check_tcc(&args[1..]),
         "vault-inspect" => cmd_vault_inspect(&args[1..]),
+        "aspen-lease" => cmd_aspen_lease(&args[1..]),
         "mcp-serve" => cmd_mcp_serve(&args[1..]),
         other => {
             eprintln!("onix-darwin-ctl: error: invalid choice: '{other}'");
