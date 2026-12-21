@@ -18,6 +18,14 @@ use onix_darwin_core::apple_amx_int8::{
     gemm_i8_i16_scalar, gemm_i8_i32_parallel, gemm_i8_i32_prepacked_b, gemm_i8_i32_scalar,
     max_abs_diff_i16, max_abs_diff_i32,
 };
+use onix_darwin_core::apple_amx_quant::{
+    DEFAULT_INT4_LUT, PackedU4LutB, PackedXnor32B, PackedXnor64B, deterministic_u4_indices,
+    deterministic_u16_bits, gemm_i8_u4lut_i16_parallel, gemm_i8_u4lut_i16_prepacked_b,
+    gemm_i8_u4lut_i16_scalar, gemm_i8_u4lut_i32_parallel, gemm_i8_u4lut_i32_prepacked_b,
+    gemm_i8_u4lut_i32_scalar, gemm_xnor1b_i16_parallel, gemm_xnor1b_i16_prepacked_b,
+    gemm_xnor1b_i16_scalar, gemm_xnor1b_i32_parallel, gemm_xnor1b_i32_prepacked_b,
+    gemm_xnor1b_i32_scalar,
+};
 use onix_darwin_core::apple_compute::{
     AppleGpuDriverStack, AppleKernelStack, AppleSiliconChip, audit_britton_mac_pro_m2_ultra,
     evaluate_compute_plan, render_borealis_drirc,
@@ -36,7 +44,7 @@ subcommands:
                      --chip CHIP --ram-gib N --kernel KERNEL --driver DRIVER [--heap-pct N]
   drirc            Emit Borealis drirc XML for UMA heap_memory_percent (--heap-pct N)
   bench-amx        Run & verify Apple AMX v2 multi-cluster GEMM benchmark
-                     [--precision fp32|fp16|bf16|bf16-f32|int8|int8-i16] [--size N | --m M --n N --k K] [--iters N] [--cpus 4,8,16,20] [--prepack-b] [--verify]";
+                     [--precision fp32|fp16|bf16|bf16-f32|int8|int8-i16|int4-lut|int4-lut-i16|xnor-1bit|xnor-1bit-i32] [--size N | --m M --n N --k K] [--iters N] [--cpus 4,8,16,20] [--prepack-b] [--verify]";
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     if *idx + 1 >= args.len() {
@@ -598,6 +606,238 @@ pub fn cmd_apple_compute(args: &[String]) -> i32 {
                             backend,
                         );
                         let err = max_abs_diff_i16(&ref_c, &hw_c) as f64;
+                        (elapsed, Some(err), err == 0.0)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Int4Lut => {
+                    drop((a_f32, b_f32));
+                    let a = deterministic_i8_matrix(m, k, 1337, 127);
+                    let b_idx = deterministic_u4_indices(k, n, 4242);
+                    let mut c = vec![0i32; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedU4LutB::pack(&b_idx, DEFAULT_INT4_LUT, n, k, &cpus);
+                        gemm_i8_u4lut_i32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_u4lut_i32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_i8_u4lut_i32_parallel(
+                            &a,
+                            &b_idx,
+                            &DEFAULT_INT4_LUT,
+                            &mut c,
+                            dims,
+                            &cpus,
+                            backend,
+                        );
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_u4lut_i32_parallel(
+                                &a,
+                                &b_idx,
+                                &DEFAULT_INT4_LUT,
+                                &mut c,
+                                dims,
+                                &cpus,
+                                backend,
+                            );
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vk) = (m.min(128), n.min(128), k.min(128));
+                        let va = deterministic_i8_matrix(vm, vk, 101, 127);
+                        let vb = deterministic_u4_indices(vk, vn, 202);
+                        let mut ref_c = vec![0i32; vm * vn];
+                        let mut hw_c = vec![0i32; vm * vn];
+                        gemm_i8_u4lut_i32_scalar(&va, &vb, &DEFAULT_INT4_LUT, &mut ref_c, vm, vn, vk);
+                        gemm_i8_u4lut_i32_parallel(
+                            &va,
+                            &vb,
+                            &DEFAULT_INT4_LUT,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vk),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_i32(&ref_c, &hw_c) as f64;
+                        (elapsed, Some(err), err == 0.0)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Int4LutI16 => {
+                    drop((a_f32, b_f32));
+                    let a = deterministic_i8_matrix(m, k, 1337, 7);
+                    let b_idx = deterministic_u4_indices(k, n, 4242);
+                    let mut c = vec![0i16; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedU4LutB::pack(&b_idx, DEFAULT_INT4_LUT, n, k, &cpus);
+                        gemm_i8_u4lut_i16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_u4lut_i16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_i8_u4lut_i16_parallel(
+                            &a,
+                            &b_idx,
+                            &DEFAULT_INT4_LUT,
+                            &mut c,
+                            dims,
+                            &cpus,
+                            backend,
+                        );
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_u4lut_i16_parallel(
+                                &a,
+                                &b_idx,
+                                &DEFAULT_INT4_LUT,
+                                &mut c,
+                                dims,
+                                &cpus,
+                                backend,
+                            );
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vk) = (m.min(128), n.min(128), k.min(128));
+                        let va = deterministic_i8_matrix(vm, vk, 101, 7);
+                        let vb = deterministic_u4_indices(vk, vn, 202);
+                        let mut ref_c = vec![0i16; vm * vn];
+                        let mut hw_c = vec![0i16; vm * vn];
+                        gemm_i8_u4lut_i16_scalar(&va, &vb, &DEFAULT_INT4_LUT, &mut ref_c, vm, vn, vk);
+                        gemm_i8_u4lut_i16_parallel(
+                            &va,
+                            &vb,
+                            &DEFAULT_INT4_LUT,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vk),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_i16(&ref_c, &hw_c) as f64;
+                        (elapsed, Some(err), err == 0.0)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Xnor1Bit => {
+                    drop((a_f32, b_f32));
+                    let k_words = k.div_ceil(16);
+                    let a = deterministic_u16_bits(m, k_words, 1337);
+                    let b = deterministic_u16_bits(k_words, n, 4242);
+                    let mut c = vec![0i16; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedXnor64B::pack(&b, n, k_words, &cpus);
+                        gemm_xnor1b_i16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_xnor1b_i16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_xnor1b_i16_parallel(
+                            &a,
+                            &b,
+                            &mut c,
+                            GemmDims::new(m, n, k_words),
+                            &cpus,
+                            backend,
+                        );
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_xnor1b_i16_parallel(
+                                &a,
+                                &b,
+                                &mut c,
+                                GemmDims::new(m, n, k_words),
+                                &cpus,
+                                backend,
+                            );
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vkw) = (m.min(128), n.min(128), k_words.min(32));
+                        let va = deterministic_u16_bits(vm, vkw, 101);
+                        let vb = deterministic_u16_bits(vkw, vn, 202);
+                        let mut ref_c = vec![0i16; vm * vn];
+                        let mut hw_c = vec![0i16; vm * vn];
+                        gemm_xnor1b_i16_scalar(&va, &vb, &mut ref_c, vm, vn, vkw);
+                        gemm_xnor1b_i16_parallel(
+                            &va,
+                            &vb,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vkw),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_i16(&ref_c, &hw_c) as f64;
+                        (elapsed, Some(err), err == 0.0)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Xnor1BitI32 => {
+                    drop((a_f32, b_f32));
+                    let k_words = k.div_ceil(16);
+                    let a = deterministic_u16_bits(m, k_words, 1337);
+                    let b = deterministic_u16_bits(k_words, n, 4242);
+                    let mut c = vec![0i32; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedXnor32B::pack(&b, n, k_words, &cpus);
+                        gemm_xnor1b_i32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_xnor1b_i32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_xnor1b_i32_parallel(
+                            &a,
+                            &b,
+                            &mut c,
+                            GemmDims::new(m, n, k_words),
+                            &cpus,
+                            backend,
+                        );
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_xnor1b_i32_parallel(
+                                &a,
+                                &b,
+                                &mut c,
+                                GemmDims::new(m, n, k_words),
+                                &cpus,
+                                backend,
+                            );
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vkw) = (m.min(128), n.min(128), k_words.min(32));
+                        let va = deterministic_u16_bits(vm, vkw, 101);
+                        let vb = deterministic_u16_bits(vkw, vn, 202);
+                        let mut ref_c = vec![0i32; vm * vn];
+                        let mut hw_c = vec![0i32; vm * vn];
+                        gemm_xnor1b_i32_scalar(&va, &vb, &mut ref_c, vm, vn, vkw);
+                        gemm_xnor1b_i32_parallel(
+                            &va,
+                            &vb,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vkw),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_i32(&ref_c, &hw_c) as f64;
                         (elapsed, Some(err), err == 0.0)
                     } else {
                         (elapsed, None, true)

@@ -50,6 +50,12 @@ pub enum AmxPrecision {
     Bf16F32,
     Int8,
     Int8I16,
+    Int4Lut,
+    Int4LutI16,
+    #[serde(rename = "xnor-1bit")]
+    Xnor1Bit,
+    #[serde(rename = "xnor-1bit-i32")]
+    Xnor1BitI32,
 }
 
 impl AmxPrecision {
@@ -61,6 +67,10 @@ impl AmxPrecision {
             "bf16-f32" | "bf16f32" | "bf16_f32" => Some(Self::Bf16F32),
             "int8" | "i8" | "i8-i32" | "int8-i32" => Some(Self::Int8),
             "int8-i16" | "i8-i16" | "int8i16" => Some(Self::Int8I16),
+            "int4-lut" | "int4" | "i4" | "int4-i32" => Some(Self::Int4Lut),
+            "int4-lut-i16" | "int4-i16" | "i4-i16" => Some(Self::Int4LutI16),
+            "xnor-1bit" | "xnor" | "xnor1b" | "1bit" => Some(Self::Xnor1Bit),
+            "xnor-1bit-i32" | "xnor-i32" | "1bit-i32" => Some(Self::Xnor1BitI32),
             _ => None,
         }
     }
@@ -73,6 +83,10 @@ impl AmxPrecision {
             Self::Bf16F32 => "bf16-f32",
             Self::Int8 => "int8",
             Self::Int8I16 => "int8-i16",
+            Self::Int4Lut => "int4-lut",
+            Self::Int4LutI16 => "int4-lut-i16",
+            Self::Xnor1Bit => "xnor-1bit",
+            Self::Xnor1BitI32 => "xnor-1bit-i32",
         }
     }
 }
