@@ -13,6 +13,11 @@ use onix_darwin_core::apple_amx::{
     gemm_f32_prepacked_b, gemm_f32_scalar, max_abs_diff_bf16, max_abs_diff_f16, max_abs_diff_f32,
     parse_apple_amx_cpuinfo, select_backend,
 };
+use onix_darwin_core::apple_amx_int8::{
+    PackedI8B, deterministic_i8_matrix, gemm_i8_i16_parallel, gemm_i8_i16_prepacked_b,
+    gemm_i8_i16_scalar, gemm_i8_i32_parallel, gemm_i8_i32_prepacked_b, gemm_i8_i32_scalar,
+    max_abs_diff_i16, max_abs_diff_i32,
+};
 use onix_darwin_core::apple_compute::{
     AppleGpuDriverStack, AppleKernelStack, AppleSiliconChip, audit_britton_mac_pro_m2_ultra,
     evaluate_compute_plan, render_borealis_drirc,
@@ -31,7 +36,7 @@ subcommands:
                      --chip CHIP --ram-gib N --kernel KERNEL --driver DRIVER [--heap-pct N]
   drirc            Emit Borealis drirc XML for UMA heap_memory_percent (--heap-pct N)
   bench-amx        Run & verify Apple AMX v2 multi-cluster GEMM benchmark
-                     [--precision fp32|fp16|bf16|bf16-f32] [--size N | --m M --n N --k K] [--iters N] [--cpus 4,8,16,20] [--prepack-b] [--verify]";
+                     [--precision fp32|fp16|bf16|bf16-f32|int8|int8-i16] [--size N | --m M --n N --k K] [--iters N] [--cpus 4,8,16,20] [--prepack-b] [--verify]";
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     if *idx + 1 >= args.len() {
@@ -510,6 +515,90 @@ pub fn cmd_apple_compute(args: &[String]) -> i32 {
                         );
                         let err = max_abs_diff_f32(&ref_c, &hw_c);
                         (elapsed, Some(err), err < 1e-4)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Int8 => {
+                    drop((a_f32, b_f32));
+                    let a = deterministic_i8_matrix(m, k, 1337, 127);
+                    let b = deterministic_i8_matrix(k, n, 4242, 127);
+                    let mut c = vec![0i32; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedI8B::pack(&b, n, k, &cpus);
+                        gemm_i8_i32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_i32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_i8_i32_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_i32_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vk) = (m.min(128), n.min(128), k.min(128));
+                        let va = deterministic_i8_matrix(vm, vk, 101, 127);
+                        let vb = deterministic_i8_matrix(vk, vn, 202, 127);
+                        let mut ref_c = vec![0i32; vm * vn];
+                        let mut hw_c = vec![0i32; vm * vn];
+                        gemm_i8_i32_scalar(&va, &vb, &mut ref_c, vm, vn, vk);
+                        gemm_i8_i32_parallel(
+                            &va,
+                            &vb,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vk),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_i32(&ref_c, &hw_c) as f64;
+                        (elapsed, Some(err), err == 0.0)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Int8I16 => {
+                    drop((a_f32, b_f32));
+                    let a = deterministic_i8_matrix(m, k, 1337, 7);
+                    let b = deterministic_i8_matrix(k, n, 4242, 7);
+                    let mut c = vec![0i16; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedI8B::pack(&b, n, k, &cpus);
+                        gemm_i8_i16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_i16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_i8_i16_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_i8_i16_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vk) = (m.min(128), n.min(128), k.min(128));
+                        let va = deterministic_i8_matrix(vm, vk, 101, 7);
+                        let vb = deterministic_i8_matrix(vk, vn, 202, 7);
+                        let mut ref_c = vec![0i16; vm * vn];
+                        let mut hw_c = vec![0i16; vm * vn];
+                        gemm_i8_i16_scalar(&va, &vb, &mut ref_c, vm, vn, vk);
+                        gemm_i8_i16_parallel(
+                            &va,
+                            &vb,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vk),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_i16(&ref_c, &hw_c) as f64;
+                        (elapsed, Some(err), err == 0.0)
                     } else {
                         (elapsed, None, true)
                     }

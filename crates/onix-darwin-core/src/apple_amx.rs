@@ -48,6 +48,8 @@ pub enum AmxPrecision {
     Fp16,
     Bf16,
     Bf16F32,
+    Int8,
+    Int8I16,
 }
 
 impl AmxPrecision {
@@ -57,6 +59,8 @@ impl AmxPrecision {
             "fp16" | "f16" => Some(Self::Fp16),
             "bf16" => Some(Self::Bf16),
             "bf16-f32" | "bf16f32" | "bf16_f32" => Some(Self::Bf16F32),
+            "int8" | "i8" | "i8-i32" | "int8-i32" => Some(Self::Int8),
+            "int8-i16" | "i8-i16" | "int8i16" => Some(Self::Int8I16),
             _ => None,
         }
     }
@@ -67,6 +71,8 @@ impl AmxPrecision {
             Self::Fp16 => "fp16",
             Self::Bf16 => "bf16",
             Self::Bf16F32 => "bf16-f32",
+            Self::Int8 => "int8",
+            Self::Int8I16 => "int8-i16",
         }
     }
 }
@@ -225,11 +231,16 @@ struct AlignedF32Row([f32; 16]);
 #[derive(Clone, Copy)]
 struct AlignedU16Pair([u16; 64]);
 
-/// 64-byte aligned 32-element `u16` (`f16`/`bf16`) row (for AMX `LDY` / `LDX` / `STZ`).
+/// 64-byte aligned 32-element `u16` (`f16`/`bf16`) row (for AMX `STZ`).
 #[cfg(target_arch = "aarch64")]
 #[repr(align(64))]
 #[derive(Clone, Copy)]
 struct AlignedU16Row([u16; 32]);
+
+/// 128-byte aligned 64-row Z-register dump buffer (enables `PAIR_BIT` `STZ`).
+#[cfg(target_arch = "aarch64")]
+#[repr(align(128))]
+struct AlignedZ64<T>([T; 64]);
 
 /// Portable scalar reference `C[m, n] = A[m, k] * B[k, n]` (`f32`).
 pub fn gemm_f32_scalar(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
@@ -297,15 +308,21 @@ pub fn gemm_bf16_f32_scalar(a: &[u16], b: &[u16], c: &mut [f32], m: usize, n: us
 fn pack_all_a_f32(a: &[f32], m: usize, k: usize) -> Vec<AlignedF32Pair> {
     let m_tiles = m.div_ceil(32);
     let mut out = vec![AlignedF32Pair([0.0f32; 32]); m_tiles * k];
+    const P_BLOCK: usize = 64;
     for mt in 0..m_tiles {
         let m0 = mt * 32;
         let rows = (m - m0).min(32);
         let panel = &mut out[mt * k..(mt + 1) * k];
-        for r in 0..rows {
-            let src = &a[(m0 + r) * k..(m0 + r + 1) * k];
-            for p in 0..k {
-                panel[p].0[r] = src[p];
+        let mut p0 = 0usize;
+        while p0 < k {
+            let p_end = (p0 + P_BLOCK).min(k);
+            for r in 0..rows {
+                let src = &a[(m0 + r) * k..(m0 + r + 1) * k];
+                for p in p0..p_end {
+                    panel[p].0[r] = src[p];
+                }
             }
+            p0 = p_end;
         }
     }
     out
@@ -326,19 +343,32 @@ fn pack_all_b_f32(b: &[f32], n: usize, k: usize) -> Vec<AlignedF32Pair> {
     out
 }
 
+/// Cache-blocked L1-resident pack of `A[m, k]` (`u16`) into 128B pairs (2 `k`-steps per pair)
+/// so AMX `LDY` uses `PAIR_BIT` (2x fewer loads per inner loop iteration).
 #[cfg(target_arch = "aarch64")]
-fn pack_all_a_u16_32(a: &[u16], m: usize, k: usize) -> Vec<AlignedU16Row> {
+fn pack_all_a_u16_32_pairs(a: &[u16], m: usize, k: usize) -> Vec<AlignedU16Pair> {
     let m_tiles = m.div_ceil(32);
-    let mut out = vec![AlignedU16Row([0u16; 32]); m_tiles * k];
+    let k_pairs = k.div_ceil(2);
+    let mut out = vec![AlignedU16Pair([0u16; 64]); m_tiles * k_pairs];
+    const Q_BLOCK: usize = 32;
     for mt in 0..m_tiles {
         let m0 = mt * 32;
         let rows = (m - m0).min(32);
-        let panel = &mut out[mt * k..(mt + 1) * k];
-        for r in 0..rows {
-            let src = &a[(m0 + r) * k..(m0 + r + 1) * k];
-            for p in 0..k {
-                panel[p].0[r] = src[p];
+        let panel = &mut out[mt * k_pairs..(mt + 1) * k_pairs];
+        let mut q0 = 0usize;
+        while q0 < k_pairs {
+            let q_end = (q0 + Q_BLOCK).min(k_pairs);
+            for r in 0..rows {
+                let src = &a[(m0 + r) * k..(m0 + r + 1) * k];
+                for (q, slot) in panel[q0..q_end].iter_mut().enumerate() {
+                    let p0 = (q0 + q) * 2;
+                    slot.0[r] = src[p0];
+                    if p0 + 1 < k {
+                        slot.0[32 + r] = src[p0 + 1];
+                    }
+                }
             }
+            q0 = q_end;
         }
     }
     out
@@ -360,15 +390,21 @@ fn pack_all_b_u16_64(b: &[u16], n: usize, k: usize) -> Vec<AlignedU16Pair> {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_all_b_u16_32(b: &[u16], n: usize, k: usize) -> Vec<AlignedU16Row> {
+fn pack_all_b_u16_32_pairs(b: &[u16], n: usize, k: usize) -> Vec<AlignedU16Pair> {
     let n_tiles = n.div_ceil(32);
-    let mut out = vec![AlignedU16Row([0u16; 32]); n_tiles * k];
-    for p in 0..k {
-        let b_row = &b[p * n..(p + 1) * n];
-        for nt in 0..n_tiles {
-            let n0 = nt * 32;
-            let cols = (n - n0).min(32);
-            out[nt * k + p].0[..cols].copy_from_slice(&b_row[n0..n0 + cols]);
+    let k_pairs = k.div_ceil(2);
+    let mut out = vec![AlignedU16Pair([0u16; 64]); n_tiles * k_pairs];
+    for nt in 0..n_tiles {
+        let n0 = nt * 32;
+        let cols = (n - n0).min(32);
+        let panel = &mut out[nt * k_pairs..(nt + 1) * k_pairs];
+        for (q, slot) in panel.iter_mut().enumerate() {
+            let p0 = q * 2;
+            slot.0[..cols].copy_from_slice(&b[p0 * n + n0..p0 * n + n0 + cols]);
+            if p0 + 1 < k {
+                slot.0[32..32 + cols]
+                    .copy_from_slice(&b[(p0 + 1) * n + n0..(p0 + 1) * n + n0 + cols]);
+            }
         }
     }
     out
@@ -437,18 +473,24 @@ fn pack_all_b_u16_64_parallel(b: &[u16], n: usize, k: usize, cluster_cpus: &[usi
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_all_b_u16_32_parallel(b: &[u16], n: usize, k: usize, cluster_cpus: &[usize]) -> Vec<AlignedU16Row> {
+fn pack_all_b_u16_32_pairs_parallel(
+    b: &[u16],
+    n: usize,
+    k: usize,
+    cluster_cpus: &[usize],
+) -> Vec<AlignedU16Pair> {
     let n_tiles = n.div_ceil(32);
-    let mut out = vec![AlignedU16Row([0u16; 32]); n_tiles * k];
+    let k_pairs = k.div_ceil(2);
+    let mut out = vec![AlignedU16Pair([0u16; 64]); n_tiles * k_pairs];
     let workers = cluster_cpus.len().max(1).min(n_tiles.max(1));
     if workers <= 1 {
-        return pack_all_b_u16_32(b, n, k);
+        return pack_all_b_u16_32_pairs(b, n, k);
     }
     let tiles_per = n_tiles.div_ceil(workers);
     std::thread::scope(|scope| {
-        for (idx, chunk) in out.chunks_mut(tiles_per * k).enumerate() {
+        for (idx, chunk) in out.chunks_mut(tiles_per * k_pairs).enumerate() {
             let nt_start = idx * tiles_per;
-            let nt_count = chunk.len() / k;
+            let nt_count = chunk.len() / k_pairs;
             let cpu = cluster_cpus[idx % cluster_cpus.len()];
             scope.spawn(move || {
                 pin_current_thread_to_cpu(cpu);
@@ -456,9 +498,15 @@ fn pack_all_b_u16_32_parallel(b: &[u16], n: usize, k: usize, cluster_cpus: &[usi
                     let nt = nt_start + local_nt;
                     let n0 = nt * 32;
                     let cols = (n - n0).min(32);
-                    let dst_panel = &mut chunk[local_nt * k..(local_nt + 1) * k];
-                    for p in 0..k {
-                        dst_panel[p].0[..cols].copy_from_slice(&b[p * n + n0..p * n + n0 + cols]);
+                    let dst_panel = &mut chunk[local_nt * k_pairs..(local_nt + 1) * k_pairs];
+                    for (q, slot) in dst_panel.iter_mut().enumerate() {
+                        let p0 = q * 2;
+                        slot.0[..cols]
+                            .copy_from_slice(&b[p0 * n + n0..p0 * n + n0 + cols]);
+                        if p0 + 1 < k {
+                            slot.0[32..32 + cols]
+                                .copy_from_slice(&b[(p0 + 1) * n + n0..(p0 + 1) * n + n0 + cols]);
+                        }
                     }
                 }
             });
@@ -538,7 +586,7 @@ pub struct PackedBf16ToF32B {
     n: usize,
     k: usize,
     #[cfg(target_arch = "aarch64")]
-    panels: Vec<AlignedU16Row>,
+    panels: Vec<AlignedU16Pair>,
     #[cfg(not(target_arch = "aarch64"))]
     raw: Vec<u16>,
 }
@@ -551,7 +599,7 @@ impl PackedBf16ToF32B {
             Self {
                 n,
                 k,
-                panels: pack_all_b_u16_32_parallel(b, n, k, cluster_cpus),
+                panels: pack_all_b_u16_32_pairs_parallel(b, n, k, cluster_cpus),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -568,7 +616,7 @@ impl PackedBf16ToF32B {
 
 #[cfg(target_arch = "aarch64")]
 mod hw {
-    use super::{AlignedF32Pair, AlignedF32Row, AlignedU16Pair, AlignedU16Row};
+    use super::{AlignedF32Pair, AlignedF32Row, AlignedU16Pair, AlignedU16Row, AlignedZ64};
     use core::arch::asm;
 
     // Hardware-verified Apple M2 Ultra AMX v2 instruction encodings:
@@ -636,7 +684,7 @@ mod hw {
     ) {
         let m_tiles = m.div_ceil(32);
         let n_tiles = n.div_ceil(32);
-        let mut out_z = [AlignedF32Row([0.0f32; 16]); 64];
+        let mut out_z = AlignedZ64([AlignedF32Row([0.0f32; 16]); 64]);
 
         const S0_TL_Z: u64 = fma_op(0, 0, 0, true);
         const S0_TR_Z: u64 = fma_op(1, 0, 64, true);
@@ -758,8 +806,11 @@ mod hw {
                             );
                         }
 
-                        for row in 0..64usize {
-                            let stz_op = ((row as u64) << 56) | (out_z[row].0.as_mut_ptr() as u64);
+                        for pair in 0..32usize {
+                            let row = pair * 2;
+                            let stz_op = PAIR_BIT
+                                | ((row as u64) << 56)
+                                | (out_z.0[row].0.as_mut_ptr() as u64);
                             asm!(".inst 0x002010A9", in("x9") stz_op, options(nostack));
                         }
 
@@ -767,19 +818,19 @@ mod hw {
                         let lo_cols = cols.min(16);
                         for j in 0..lo_rows {
                             let dst = &mut c[(m0 + j) * n + n0..(m0 + j) * n + n0 + cols];
-                            dst[..lo_cols].copy_from_slice(&out_z[4 * j].0[..lo_cols]);
+                            dst[..lo_cols].copy_from_slice(&out_z.0[4 * j].0[..lo_cols]);
                             if cols > 16 {
-                                dst[16..cols].copy_from_slice(&out_z[4 * j + 1].0[..(cols - 16)]);
+                                dst[16..cols].copy_from_slice(&out_z.0[4 * j + 1].0[..(cols - 16)]);
                             }
                         }
                         if rows > 16 {
                             for j in 0..(rows - 16) {
                                 let dst = &mut c
                                     [(m0 + 16 + j) * n + n0..(m0 + 16 + j) * n + n0 + cols];
-                                dst[..lo_cols].copy_from_slice(&out_z[4 * j + 2].0[..lo_cols]);
+                                dst[..lo_cols].copy_from_slice(&out_z.0[4 * j + 2].0[..lo_cols]);
                                 if cols > 16 {
                                     dst[16..cols]
-                                        .copy_from_slice(&out_z[4 * j + 3].0[..(cols - 16)]);
+                                        .copy_from_slice(&out_z.0[4 * j + 3].0[..(cols - 16)]);
                                 }
                             }
                         }
@@ -793,13 +844,14 @@ mod hw {
     }
 
     /// Tight zero-`mov` 4x register-pipelined `32x64` kernel for `FMA16` (`is_bf16=false`)
-    /// or `MATFP BF16->BF16` (`is_bf16=true`). Each loop iteration executes 16,384 FLOPs.
+    /// or `MATFP BF16->BF16` (`is_bf16=true`). Uses `PAIR_BIT` on `LDY`, `LDX`, and `STZ`
+    /// (only 2 `LDY` + 4 `LDX` per 8 `FMA16`/`MATFP` = 16,384 FLOPs per loop iteration).
     ///
     /// # Safety
     /// Caller must verify `apple_amx` CPU support before calling.
     #[inline(never)]
     pub unsafe fn amx_gemm_u16_32x64_packed<const IS_BF16: bool>(
-        a_packed: &[AlignedU16Row],
+        a_packed: &[AlignedU16Pair],
         b_packed: &[AlignedU16Pair],
         c: &mut [u16],
         m: usize,
@@ -808,10 +860,8 @@ mod hw {
     ) {
         let m_tiles = m.div_ceil(32);
         let n_tiles = n.div_ceil(64);
-        let mut out_z = [AlignedU16Row([0u16; 32]); 64];
-
-        const S0_L_Z: u64 = fma_op(0, 0, 0, true);
-        const S0_R_Z: u64 = fma_op(1, 0, 64, true);
+        let k_pairs = k.div_ceil(2);
+        let mut out_z = AlignedZ64([AlignedU16Row([0u16; 32]); 64]);
 
         const S0_L: u64 = fma_op(0, 0, 0, false);
         const S0_R: u64 = fma_op(1, 0, 64, false);
@@ -822,7 +872,7 @@ mod hw {
         const S3_L: u64 = fma_op(0, 192, 384, false);
         const S3_R: u64 = fma_op(1, 192, 448, false);
 
-        // SAFETY: Caller verified `apple_amx`; all slice pointers are 128/64-byte aligned.
+        // SAFETY: Caller verified `apple_amx`; all slice pointers are 128-byte aligned.
         unsafe {
             asm!(".inst 0x00201220", options(nostack)); // AMX_SET once
 
@@ -833,83 +883,44 @@ mod hw {
                 for mt in 0..m_tiles {
                     let m0 = mt * 32;
                     let rows = (m - m0).min(32);
-                    let a_base = a_packed.as_ptr().add(mt * k) as u64;
+                    let a_base = a_packed.as_ptr().add(mt * k_pairs) as u64;
 
                     for nt in nt0..nt_end {
                         let n0 = nt * 64;
                         let cols = (n - n0).min(64);
                         let b_base = b_packed.as_ptr().add(nt * k) as u64;
 
-                        if k > 0 {
-                            let y_init = a_base;
-                            let x_init = PAIR_BIT | b_base;
-                            if IS_BF16 {
-                                // MATFP has no skip_z bit; clear all 64 Z-rows in 4 cycles first.
-                                amx_zero_z();
-                                asm!(
-                                    ".inst 0x00201020", // LDY x0
-                                    ".inst 0x00201001", // LDX x1
-                                    ".inst 0x002012A9", // MATFP x9
-                                    ".inst 0x002012AA", // MATFP x10
-                                    in("x0") y_init,
-                                    in("x1") x_init,
-                                    in("x9") S0_L,
-                                    in("x10") S0_R,
-                                    options(nostack)
-                                );
-                            } else {
-                                asm!(
-                                    ".inst 0x00201020", // LDY x0
-                                    ".inst 0x00201001", // LDX x1
-                                    ".inst 0x002011E9", // FMA16 x9
-                                    ".inst 0x002011EA", // FMA16 x10
-                                    in("x0") y_init,
-                                    in("x1") x_init,
-                                    in("x9") S0_L_Z,
-                                    in("x10") S0_R_Z,
-                                    options(nostack)
-                                );
-                            }
-                        }
+                        amx_zero_z();
 
-                        let rem = k.saturating_sub(1);
-                        let quads = rem / 4;
+                        let quads = k / 4;
                         if quads > 0 {
-                            let a1 = a_base + 64;
-                            let b1 = b_base + 128;
-                            let y0 = a1;
-                            let x0 = PAIR_BIT | b1;
-                            let y1 = (1u64 << 56) | (a1 + 64);
-                            let x1 = PAIR_BIT | (2u64 << 56) | (b1 + 128);
-                            let y2 = (2u64 << 56) | (a1 + 128);
-                            let x2 = PAIR_BIT | (4u64 << 56) | (b1 + 256);
-                            let y3 = (3u64 << 56) | (a1 + 192);
-                            let x3 = PAIR_BIT | (6u64 << 56) | (b1 + 384);
+                            let y0 = PAIR_BIT | a_base;
+                            let y1 = PAIR_BIT | (2u64 << 56) | (a_base + 128);
+                            let x0 = PAIR_BIT | b_base;
+                            let x1 = PAIR_BIT | (2u64 << 56) | (b_base + 128);
+                            let x2 = PAIR_BIT | (4u64 << 56) | (b_base + 256);
+                            let x3 = PAIR_BIT | (6u64 << 56) | (b_base + 384);
 
                             if IS_BF16 {
                                 asm!(
                                     "2:",
-                                    ".inst 0x00201020", // LDY x0 (Y0)
+                                    ".inst 0x00201020", // LDY x0 (Y0,Y1 = k+0,k+1)
                                     ".inst 0x00201001", // LDX x1 (X0,X1)
-                                    ".inst 0x00201022", // LDY x2 (Y1)
+                                    ".inst 0x00201022", // LDY x2 (Y2,Y3 = k+2,k+3)
                                     ".inst 0x00201003", // LDX x3 (X2,X3)
                                     "add x0, x0, #256",
                                     "add x1, x1, #512",
                                     ".inst 0x002012A9", // MATFP x9  (S0 L)
                                     ".inst 0x002012AA", // MATFP x10 (S0 R)
-                                    ".inst 0x00201024", // LDY x4 (Y2)
                                     ".inst 0x00201005", // LDX x5 (X4,X5)
                                     "add x2, x2, #256",
                                     "add x3, x3, #512",
                                     ".inst 0x002012AB", // MATFP x11 (S1 L)
                                     ".inst 0x002012AC", // MATFP x12 (S1 R)
-                                    ".inst 0x00201026", // LDY x6 (Y3)
                                     ".inst 0x00201007", // LDX x7 (X6,X7)
-                                    "add x4, x4, #256",
                                     "add x5, x5, #512",
                                     ".inst 0x002012AD", // MATFP x13 (S2 L)
                                     ".inst 0x002012AE", // MATFP x14 (S2 R)
-                                    "add x6, x6, #256",
                                     "add x7, x7, #512",
                                     ".inst 0x002012AF", // MATFP x15 (S3 L)
                                     ".inst 0x002012B0", // MATFP x16 (S3 R)
@@ -917,8 +928,7 @@ mod hw {
                                     "b.ne 2b",
                                     inout("x0") y0 => _, inout("x1") x0 => _,
                                     inout("x2") y1 => _, inout("x3") x1 => _,
-                                    inout("x4") y2 => _, inout("x5") x2 => _,
-                                    inout("x6") y3 => _, inout("x7") x3 => _,
+                                    inout("x5") x2 => _, inout("x7") x3 => _,
                                     in("x9") S0_L, in("x10") S0_R,
                                     in("x11") S1_L, in("x12") S1_R,
                                     in("x13") S2_L, in("x14") S2_R,
@@ -929,27 +939,23 @@ mod hw {
                             } else {
                                 asm!(
                                     "2:",
-                                    ".inst 0x00201020", // LDY x0 (Y0)
+                                    ".inst 0x00201020", // LDY x0 (Y0,Y1 = k+0,k+1)
                                     ".inst 0x00201001", // LDX x1 (X0,X1)
-                                    ".inst 0x00201022", // LDY x2 (Y1)
+                                    ".inst 0x00201022", // LDY x2 (Y2,Y3 = k+2,k+3)
                                     ".inst 0x00201003", // LDX x3 (X2,X3)
                                     "add x0, x0, #256",
                                     "add x1, x1, #512",
                                     ".inst 0x002011E9", // FMA16 x9  (S0 L)
                                     ".inst 0x002011EA", // FMA16 x10 (S0 R)
-                                    ".inst 0x00201024", // LDY x4 (Y2)
                                     ".inst 0x00201005", // LDX x5 (X4,X5)
                                     "add x2, x2, #256",
                                     "add x3, x3, #512",
                                     ".inst 0x002011EB", // FMA16 x11 (S1 L)
                                     ".inst 0x002011EC", // FMA16 x12 (S1 R)
-                                    ".inst 0x00201026", // LDY x6 (Y3)
                                     ".inst 0x00201007", // LDX x7 (X6,X7)
-                                    "add x4, x4, #256",
                                     "add x5, x5, #512",
                                     ".inst 0x002011ED", // FMA16 x13 (S2 L)
                                     ".inst 0x002011EE", // FMA16 x14 (S2 R)
-                                    "add x6, x6, #256",
                                     "add x7, x7, #512",
                                     ".inst 0x002011EF", // FMA16 x15 (S3 L)
                                     ".inst 0x002011F0", // FMA16 x16 (S3 R)
@@ -957,8 +963,7 @@ mod hw {
                                     "b.ne 2b",
                                     inout("x0") y0 => _, inout("x1") x0 => _,
                                     inout("x2") y1 => _, inout("x3") x1 => _,
-                                    inout("x4") y2 => _, inout("x5") x2 => _,
-                                    inout("x6") y3 => _, inout("x7") x3 => _,
+                                    inout("x5") x2 => _, inout("x7") x3 => _,
                                     in("x9") S0_L, in("x10") S0_R,
                                     in("x11") S1_L, in("x12") S1_R,
                                     in("x13") S2_L, in("x14") S2_R,
@@ -969,9 +974,9 @@ mod hw {
                             }
                         }
 
-                        let tail_start = 1 + quads * 4;
+                        let tail_start = quads * 4;
                         for p in tail_start..k {
-                            let yp = a_base + (p as u64) * 64;
+                            let yp = (a_base + ((p / 2) as u64) * 128) + ((p & 1) as u64) * 64;
                             let xp = PAIR_BIT | (b_base + (p as u64) * 128);
                             if IS_BF16 {
                                 asm!(
@@ -1000,17 +1005,21 @@ mod hw {
                             }
                         }
 
-                        for row in 0..64usize {
-                            let stz_op = ((row as u64) << 56) | (out_z[row].0.as_mut_ptr() as u64);
+                        for pair in 0..32usize {
+                            let row = pair * 2;
+                            let stz_op = PAIR_BIT
+                                | ((row as u64) << 56)
+                                | (out_z.0[row].0.as_mut_ptr() as u64);
                             asm!(".inst 0x002010A9", in("x9") stz_op, options(nostack));
                         }
 
                         let lo_cols = cols.min(32);
                         for j in 0..rows {
                             let dst = &mut c[(m0 + j) * n + n0..(m0 + j) * n + n0 + cols];
-                            dst[..lo_cols].copy_from_slice(&out_z[2 * j].0[..lo_cols]);
+                            dst[..lo_cols].copy_from_slice(&out_z.0[2 * j].0[..lo_cols]);
                             if cols > 32 {
-                                dst[32..cols].copy_from_slice(&out_z[2 * j + 1].0[..(cols - 32)]);
+                                dst[32..cols]
+                                    .copy_from_slice(&out_z.0[2 * j + 1].0[..(cols - 32)]);
                             }
                         }
                     }
@@ -1022,15 +1031,16 @@ mod hw {
         }
     }
 
-    /// Tight zero-`mov` 4x register-pipelined `MATFP BF16 -> FP32` (`32x32` tile,
+    /// Tight zero-`mov` 8x register-pipelined `MATFP BF16 -> FP32` (`32x32` tile,
     /// full IEEE-754 FP32 accumulation into even/odd Z-row pairs `Z[2*j]`, `Z[2*j+1]`).
+    /// Uses `PAIR_BIT` on `LDY`, `LDX`, and `STZ` (4 `LDY` + 4 `LDX` per 8 `MATFP`).
     ///
     /// # Safety
     /// Caller must verify `apple_amx` CPU support before calling.
     #[inline(never)]
     pub unsafe fn amx_gemm_bf16_f32_packed(
-        a_packed: &[AlignedU16Row],
-        b_packed: &[AlignedU16Row],
+        a_packed: &[AlignedU16Pair],
+        b_packed: &[AlignedU16Pair],
         c: &mut [f32],
         m: usize,
         n: usize,
@@ -1038,14 +1048,19 @@ mod hw {
     ) {
         let m_tiles = m.div_ceil(32);
         let n_tiles = n.div_ceil(32);
-        let mut out_z = [AlignedF32Row([0.0f32; 16]); 64];
+        let k_pairs = k.div_ceil(2);
+        let mut out_z = AlignedZ64([AlignedF32Row([0.0f32; 16]); 64]);
 
         const S0: u64 = matfp_op(0, 0, 0, true);
         const S1: u64 = matfp_op(0, 64, 64, true);
         const S2: u64 = matfp_op(0, 128, 128, true);
         const S3: u64 = matfp_op(0, 192, 192, true);
+        const S4: u64 = matfp_op(0, 256, 256, true);
+        const S5: u64 = matfp_op(0, 320, 320, true);
+        const S6: u64 = matfp_op(0, 384, 384, true);
+        const S7: u64 = matfp_op(0, 448, 448, true);
 
-        // SAFETY: Caller verified `apple_amx`; all slice pointers are 64-byte aligned.
+        // SAFETY: Caller verified `apple_amx`; all slice pointers are 128-byte aligned.
         unsafe {
             asm!(".inst 0x00201220", options(nostack)); // AMX_SET once
 
@@ -1056,81 +1071,70 @@ mod hw {
                 for mt in 0..m_tiles {
                     let m0 = mt * 32;
                     let rows = (m - m0).min(32);
-                    let a_base = a_packed.as_ptr().add(mt * k) as u64;
+                    let a_base = a_packed.as_ptr().add(mt * k_pairs) as u64;
 
                     for nt in nt0..nt_end {
                         let n0 = nt * 32;
                         let cols = (n - n0).min(32);
-                        let b_base = b_packed.as_ptr().add(nt * k) as u64;
+                        let b_base = b_packed.as_ptr().add(nt * k_pairs) as u64;
 
                         amx_zero_z();
 
-                        if k > 0 {
-                            asm!(
-                                ".inst 0x00201020", // LDY x0 (Y0)
-                                ".inst 0x00201001", // LDX x1 (X0)
-                                ".inst 0x002012A9", // MATFP x9 (BF16->F32)
-                                in("x0") a_base,
-                                in("x1") b_base,
-                                in("x9") S0,
-                                options(nostack)
-                            );
-                        }
-
-                        let rem = k.saturating_sub(1);
-                        let quads = rem / 4;
-                        if quads > 0 {
-                            let a1 = a_base + 64;
-                            let b1 = b_base + 64;
-                            let y0 = a1;
-                            let x0 = b1;
-                            let y1 = (1u64 << 56) | (a1 + 64);
-                            let x1 = (1u64 << 56) | (b1 + 64);
-                            let y2 = (2u64 << 56) | (a1 + 128);
-                            let x2 = (2u64 << 56) | (b1 + 128);
-                            let y3 = (3u64 << 56) | (a1 + 192);
-                            let x3 = (3u64 << 56) | (b1 + 192);
+                        let octs = k / 8;
+                        if octs > 0 {
+                            let y0 = PAIR_BIT | a_base;
+                            let x0 = PAIR_BIT | b_base;
+                            let y1 = PAIR_BIT | (2u64 << 56) | (a_base + 128);
+                            let x1 = PAIR_BIT | (2u64 << 56) | (b_base + 128);
+                            let y2 = PAIR_BIT | (4u64 << 56) | (a_base + 256);
+                            let x2 = PAIR_BIT | (4u64 << 56) | (b_base + 256);
+                            let y3 = PAIR_BIT | (6u64 << 56) | (a_base + 384);
+                            let x3 = PAIR_BIT | (6u64 << 56) | (b_base + 384);
                             asm!(
                                 "2:",
-                                ".inst 0x00201020", // LDY x0 (Y0)
-                                ".inst 0x00201001", // LDX x1 (X0)
-                                ".inst 0x00201022", // LDY x2 (Y1)
-                                ".inst 0x00201003", // LDX x3 (X1)
-                                "add x0, x0, #256",
-                                "add x1, x1, #256",
+                                ".inst 0x00201020", // LDY x0 (Y0,Y1)
+                                ".inst 0x00201001", // LDX x1 (X0,X1)
+                                ".inst 0x00201022", // LDY x2 (Y2,Y3)
+                                ".inst 0x00201003", // LDX x3 (X2,X3)
+                                "add x0, x0, #512",
+                                "add x1, x1, #512",
                                 ".inst 0x002012A9", // MATFP x9  (S0)
-                                ".inst 0x00201024", // LDY x4 (Y2)
-                                ".inst 0x00201005", // LDX x5 (X2)
-                                "add x2, x2, #256",
-                                "add x3, x3, #256",
                                 ".inst 0x002012AA", // MATFP x10 (S1)
-                                ".inst 0x00201026", // LDY x6 (Y3)
-                                ".inst 0x00201007", // LDX x7 (X3)
-                                "add x4, x4, #256",
-                                "add x5, x5, #256",
+                                ".inst 0x00201024", // LDY x4 (Y4,Y5)
+                                ".inst 0x00201005", // LDX x5 (X4,X5)
+                                "add x2, x2, #512",
+                                "add x3, x3, #512",
                                 ".inst 0x002012AB", // MATFP x11 (S2)
-                                "add x6, x6, #256",
-                                "add x7, x7, #256",
                                 ".inst 0x002012AC", // MATFP x12 (S3)
+                                ".inst 0x00201026", // LDY x6 (Y6,Y7)
+                                ".inst 0x00201007", // LDX x7 (X6,X7)
+                                "add x4, x4, #512",
+                                "add x5, x5, #512",
+                                ".inst 0x002012AD", // MATFP x13 (S4)
+                                ".inst 0x002012AE", // MATFP x14 (S5)
+                                "add x6, x6, #512",
+                                "add x7, x7, #512",
+                                ".inst 0x002012AF", // MATFP x15 (S6)
+                                ".inst 0x002012B0", // MATFP x16 (S7)
                                 "subs x17, x17, #1",
                                 "b.ne 2b",
                                 inout("x0") y0 => _, inout("x1") x0 => _,
                                 inout("x2") y1 => _, inout("x3") x1 => _,
                                 inout("x4") y2 => _, inout("x5") x2 => _,
                                 inout("x6") y3 => _, inout("x7") x3 => _,
-                                in("x9") S0,
-                                in("x10") S1,
-                                in("x11") S2,
-                                in("x12") S3,
-                                inout("x17") quads => _,
+                                in("x9") S0, in("x10") S1,
+                                in("x11") S2, in("x12") S3,
+                                in("x13") S4, in("x14") S5,
+                                in("x15") S6, in("x16") S7,
+                                inout("x17") octs => _,
                                 options(nostack)
                             );
                         }
 
-                        let tail_start = 1 + quads * 4;
+                        let tail_start = octs * 8;
                         for p in tail_start..k {
-                            let yp = a_base + (p as u64) * 64;
-                            let xp = b_base + (p as u64) * 64;
+                            let yp = (a_base + ((p / 2) as u64) * 128) + ((p & 1) as u64) * 64;
+                            let xp = (b_base + ((p / 2) as u64) * 128) + ((p & 1) as u64) * 64;
                             asm!(
                                 ".inst 0x00201020",
                                 ".inst 0x00201001",
@@ -1142,22 +1146,26 @@ mod hw {
                             );
                         }
 
-                        for row in 0..64usize {
-                            let stz_op = ((row as u64) << 56) | (out_z[row].0.as_mut_ptr() as u64);
+                        for pair in 0..32usize {
+                            let row = pair * 2;
+                            let stz_op = PAIR_BIT
+                                | ((row as u64) << 56)
+                                | (out_z.0[row].0.as_mut_ptr() as u64);
                             asm!(".inst 0x002010A9", in("x9") stz_op, options(nostack));
                         }
 
                         // MATFP BF16->FP32 stores row j even cols in Z[2*j] and odd cols in Z[2*j+1].
                         for j in 0..rows {
                             let dst = &mut c[(m0 + j) * n + n0..(m0 + j) * n + n0 + cols];
-                            let even = &out_z[2 * j].0;
-                            let odd = &out_z[2 * j + 1].0;
-                            for col in 0..cols {
-                                dst[col] = if (col & 1) == 0 {
-                                    even[col >> 1]
-                                } else {
-                                    odd[col >> 1]
-                                };
+                            let even = &out_z.0[2 * j].0;
+                            let odd = &out_z.0[2 * j + 1].0;
+                            let pairs = cols / 2;
+                            for g in 0..pairs {
+                                dst[2 * g] = even[g];
+                                dst[2 * g + 1] = odd[g];
+                            }
+                            if (cols & 1) == 1 {
+                                dst[cols - 1] = even[pairs];
                             }
                         }
                     }
@@ -1215,7 +1223,7 @@ pub fn gemm_f16(
 
     #[cfg(target_arch = "aarch64")]
     if backend == AmxBackend::AppleAmxHw {
-        let a_packed = pack_all_a_u16_32(a, m, k);
+        let a_packed = pack_all_a_u16_32_pairs(a, m, k);
         let b_packed = pack_all_b_u16_64(b, n, k);
         // SAFETY: Caller requested `AmxBackend::AppleAmxHw` after verifying CPU feature.
         unsafe {
@@ -1244,7 +1252,7 @@ pub fn gemm_bf16(
 
     #[cfg(target_arch = "aarch64")]
     if backend == AmxBackend::AppleAmxHw {
-        let a_packed = pack_all_a_u16_32(a, m, k);
+        let a_packed = pack_all_a_u16_32_pairs(a, m, k);
         let b_packed = pack_all_b_u16_64(b, n, k);
         // SAFETY: Caller requested `AmxBackend::AppleAmxHw` after verifying CPU feature.
         unsafe {
@@ -1273,8 +1281,8 @@ pub fn gemm_bf16_f32(
 
     #[cfg(target_arch = "aarch64")]
     if backend == AmxBackend::AppleAmxHw {
-        let a_packed = pack_all_a_u16_32(a, m, k);
-        let b_packed = pack_all_b_u16_32(b, n, k);
+        let a_packed = pack_all_a_u16_32_pairs(a, m, k);
+        let b_packed = pack_all_b_u16_32_pairs(b, n, k);
         // SAFETY: Caller requested `AmxBackend::AppleAmxHw` after verifying CPU feature.
         unsafe {
             hw::amx_gemm_bf16_f32_packed(&a_packed, &b_packed, c, m, n, k);
@@ -1287,7 +1295,7 @@ pub fn gemm_bf16_f32(
 }
 
 #[cfg(target_os = "linux")]
-fn pin_current_thread_to_cpu(cpu: usize) {
+pub(crate) fn pin_current_thread_to_cpu(cpu: usize) {
     // SAFETY: Standard Linux sched_setaffinity on current thread (pid 0).
     unsafe {
         let mut set: libc::cpu_set_t = core::mem::zeroed();
@@ -1300,7 +1308,7 @@ fn pin_current_thread_to_cpu(cpu: usize) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_current_thread_to_cpu(_cpu: usize) {}
+pub(crate) fn pin_current_thread_to_cpu(_cpu: usize) {}
 
 /// Partition `m` rows cleanly into `workers` contiguous slices aligned to `align`.
 pub fn partition_rows(m: usize, workers: usize, align: usize) -> Vec<(usize, usize)> {
@@ -1409,7 +1417,7 @@ pub fn gemm_f16_prepacked_b(
                 let cpu = cluster_cpus[idx % cluster_cpus.len().max(1)];
                 scope.spawn(move || {
                     pin_current_thread_to_cpu(cpu);
-                    let a_packed = pack_all_a_u16_32(a_slice, rows, k);
+                    let a_packed = pack_all_a_u16_32_pairs(a_slice, rows, k);
                     // SAFETY: Caller requested `AmxBackend::AppleAmxHw` after verifying CPU feature.
                     unsafe {
                         hw::amx_gemm_u16_32x64_packed::<false>(&a_packed, b_ref, c_slice, rows, n, k);
@@ -1463,7 +1471,7 @@ pub fn gemm_bf16_prepacked_b(
                 let cpu = cluster_cpus[idx % cluster_cpus.len().max(1)];
                 scope.spawn(move || {
                     pin_current_thread_to_cpu(cpu);
-                    let a_packed = pack_all_a_u16_32(a_slice, rows, k);
+                    let a_packed = pack_all_a_u16_32_pairs(a_slice, rows, k);
                     // SAFETY: Caller requested `AmxBackend::AppleAmxHw` after verifying CPU feature.
                     unsafe {
                         hw::amx_gemm_u16_32x64_packed::<true>(&a_packed, b_ref, c_slice, rows, n, k);
@@ -1517,7 +1525,7 @@ pub fn gemm_bf16_f32_prepacked_b(
                 let cpu = cluster_cpus[idx % cluster_cpus.len().max(1)];
                 scope.spawn(move || {
                     pin_current_thread_to_cpu(cpu);
-                    let a_packed = pack_all_a_u16_32(a_slice, rows, k);
+                    let a_packed = pack_all_a_u16_32_pairs(a_slice, rows, k);
                     // SAFETY: Caller requested `AmxBackend::AppleAmxHw` after verifying CPU feature.
                     unsafe {
                         hw::amx_gemm_bf16_f32_packed(&a_packed, b_ref, c_slice, rows, n, k);
