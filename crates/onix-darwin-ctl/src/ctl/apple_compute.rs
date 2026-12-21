@@ -7,8 +7,10 @@
 
 use onix_darwin_core::apple_amx::{
     AmxBenchReceipt, AmxPrecision, GemmDims, M2_ULTRA_AMX_CLUSTER_CPUS, PackedB16, PackedB32,
-    deterministic_f32_matrix, f32_to_f16, gemm_f16_parallel, gemm_f16_prepacked_b, gemm_f16_scalar,
-    gemm_f32_parallel, gemm_f32_prepacked_b, gemm_f32_scalar, max_abs_diff_f16, max_abs_diff_f32,
+    PackedBf16ToF32B, deterministic_f32_matrix, f32_to_bf16, f32_to_f16, gemm_bf16_f32_parallel,
+    gemm_bf16_f32_prepacked_b, gemm_bf16_f32_scalar, gemm_bf16_parallel, gemm_bf16_prepacked_b,
+    gemm_bf16_scalar, gemm_f16_parallel, gemm_f16_prepacked_b, gemm_f16_scalar, gemm_f32_parallel,
+    gemm_f32_prepacked_b, gemm_f32_scalar, max_abs_diff_bf16, max_abs_diff_f16, max_abs_diff_f32,
     parse_apple_amx_cpuinfo, select_backend,
 };
 use onix_darwin_core::apple_compute::{
@@ -28,8 +30,8 @@ subcommands:
   plan             Evaluate a chip/kernel/driver/heap plan
                      --chip CHIP --ram-gib N --kernel KERNEL --driver DRIVER [--heap-pct N]
   drirc            Emit Borealis drirc XML for UMA heap_memory_percent (--heap-pct N)
-  bench-amx        Run & verify Apple AMX multi-cluster GEMM benchmark
-                     [--precision fp32|fp16] [--size N | --m M --n N --k K] [--iters N] [--cpus 4,8,16,20] [--prepack-b] [--verify]";
+  bench-amx        Run & verify Apple AMX v2 multi-cluster GEMM benchmark
+                     [--precision fp32|fp16|bf16|bf16-f32] [--size N | --m M --n N --k K] [--iters N] [--cpus 4,8,16,20] [--prepack-b] [--verify]";
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     if *idx + 1 >= args.len() {
@@ -422,6 +424,92 @@ pub fn cmd_apple_compute(args: &[String]) -> i32 {
                         );
                         let err = max_abs_diff_f16(&ref_c, &hw_c);
                         (elapsed, Some(err), err < 0.15)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Bf16 => {
+                    let a: Vec<u16> = a_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+                    let b: Vec<u16> = b_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+                    let mut c = vec![0u16; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedB16::pack(&b, n, k, &cpus);
+                        gemm_bf16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_bf16_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_bf16_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_bf16_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vk) = (m.min(128), n.min(128), k.min(128));
+                        let va_f = deterministic_f32_matrix(vm, vk, 101);
+                        let vb_f = deterministic_f32_matrix(vk, vn, 202);
+                        let va: Vec<u16> = va_f.iter().map(|&v| f32_to_bf16(v)).collect();
+                        let vb: Vec<u16> = vb_f.iter().map(|&v| f32_to_bf16(v)).collect();
+                        let mut ref_c = vec![0u16; vm * vn];
+                        let mut hw_c = vec![0u16; vm * vn];
+                        gemm_bf16_scalar(&va, &vb, &mut ref_c, vm, vn, vk);
+                        gemm_bf16_parallel(
+                            &va,
+                            &vb,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vk),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_bf16(&ref_c, &hw_c);
+                        (elapsed, Some(err), err < 0.5)
+                    } else {
+                        (elapsed, None, true)
+                    }
+                }
+                AmxPrecision::Bf16F32 => {
+                    let a: Vec<u16> = a_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+                    let b: Vec<u16> = b_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+                    let mut c = vec![0.0f32; m * n];
+                    let elapsed = if prepack_b {
+                        let b_packed = PackedBf16ToF32B::pack(&b, n, k, &cpus);
+                        gemm_bf16_f32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_bf16_f32_prepacked_b(&a, &b_packed, &mut c, m, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    } else {
+                        gemm_bf16_f32_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_bf16_f32_parallel(&a, &b, &mut c, dims, &cpus, backend);
+                        }
+                        t0.elapsed().as_secs_f64()
+                    };
+                    if verify {
+                        let (vm, vn, vk) = (m.min(128), n.min(128), k.min(128));
+                        let va_f = deterministic_f32_matrix(vm, vk, 101);
+                        let vb_f = deterministic_f32_matrix(vk, vn, 202);
+                        let va: Vec<u16> = va_f.iter().map(|&v| f32_to_bf16(v)).collect();
+                        let vb: Vec<u16> = vb_f.iter().map(|&v| f32_to_bf16(v)).collect();
+                        let mut ref_c = vec![0.0f32; vm * vn];
+                        let mut hw_c = vec![0.0f32; vm * vn];
+                        gemm_bf16_f32_scalar(&va, &vb, &mut ref_c, vm, vn, vk);
+                        gemm_bf16_f32_parallel(
+                            &va,
+                            &vb,
+                            &mut hw_c,
+                            GemmDims::new(vm, vn, vk),
+                            &cpus,
+                            backend,
+                        );
+                        let err = max_abs_diff_f32(&ref_c, &hw_c);
+                        (elapsed, Some(err), err < 1e-4)
                     } else {
                         (elapsed, None, true)
                     }
