@@ -82,10 +82,10 @@ let
       pkgs.expat
       pkgs.libdrm
       pkgs.libdisplay-info
-      pkgs.xorg.libX11
-      pkgs.xorg.libxcb
-      pkgs.xorg.libxshmfence
-      pkgs.xorg.xcbutilkeysyms
+      pkgs.libx11
+      pkgs.libxcb
+      pkgs.libxshmfence
+      pkgs.libxcb-keysyms
       pkgs.systemdLibs
       pkgs.wayland
       pkgs.zlib
@@ -110,7 +110,7 @@ let
       cat > "$out/share/drirc.d/99-onix-borealis-uma-90.conf" <<'EOF'
       <?xml version="1.0"?>
       <driconf>
-        <device driver="hk">
+        <device>
           <application name="OnixOS Apple Silicon Compute" executable="python3.14">
             <option name="heap_memory_percent" value="90" />
           </application>
@@ -125,6 +125,62 @@ let
     meta = {
       description = "Aurora Borealis 27.0-devel Vulkan ICD (CoopMat + FP8 + 4 GiB SSBO + UMA heap_memory_percent)";
       license = lib.licenses.mit;
+      platforms = [ "aarch64-linux" ];
+    };
+  };
+
+  # Stage 2 open-source Apple Silicon kernel (aurora-silicon/linux 7.3.0.aurora21-1):
+  # ships uncompressed 16K-page ARM64 Image, apple/*.dtb (incl. t6022-j180d.dtb),
+  # drm/aurora (aurora.ko), and Apple Neural Engine drivers (ane.ko, ane_t6021.ko).
+  linuxAuroraSrc = pkgs.fetchurl {
+    url = "${omarchyRepo}/linux-aurora-7.3.0.aurora21-1-aarch64.pkg.tar.zst";
+    sha256 = "b492fab323211c1d738b1204f46868e7246340618629a21e2bc41f3622a3be4c";
+  };
+
+  linuxAuroraKernelVersion = "7.3.0-21-1-ARCH";
+
+  linuxAuroraKernel = pkgs.stdenvNoCC.mkDerivation {
+    pname = "linux-aurora";
+    version = "7.3.0.aurora21-1";
+    src = linuxAuroraSrc;
+    nativeBuildInputs = [ pkgs.zstd ];
+    dontUnpack = true;
+    dontFixup = true;
+    installPhase = ''
+      runHook preInstall
+      mkdir -p work "$out/dtbs/apple"
+      tar --zstd -xf "$src" -C work \
+        "usr/lib/modules/${linuxAuroraKernelVersion}/vmlinuz" \
+        "usr/lib/modules/${linuxAuroraKernelVersion}/dtbs"
+      install -m0444 "work/usr/lib/modules/${linuxAuroraKernelVersion}/vmlinuz" "$out/Image"
+      cp -a "work/usr/lib/modules/${linuxAuroraKernelVersion}/dtbs/"*.dtb "$out/dtbs/apple/"
+      runHook postInstall
+    '';
+    meta = {
+      description = "Open-source Aurora Silicon 7.3.0.aurora21 ARM64 16K-page kernel Image & Apple Silicon DTBs";
+      license = lib.licenses.gpl2Only;
+      platforms = [ "aarch64-linux" ];
+    };
+  };
+
+  linuxAuroraModules = pkgs.stdenvNoCC.mkDerivation {
+    pname = "linux-aurora-modules";
+    version = "7.3.0.aurora21-1";
+    src = linuxAuroraSrc;
+    nativeBuildInputs = [ pkgs.zstd ];
+    dontUnpack = true;
+    dontFixup = true;
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/lib/modules"
+      tar --zstd -xf "$src" -C "$out" --strip-components=1 "usr/lib/modules/${linuxAuroraKernelVersion}"
+      rm -f "$out/lib/modules/${linuxAuroraKernelVersion}/vmlinuz"
+      rm -rf "$out/lib/modules/${linuxAuroraKernelVersion}/dtbs"
+      runHook postInstall
+    '';
+    meta = {
+      description = "Open-source Aurora Silicon 7.3.0.aurora21 kernel modules (drm/aurora, drivers/accel/ane, nvme-apple, atlantic)";
+      license = lib.licenses.gpl2Only;
       platforms = [ "aarch64-linux" ];
     };
   };
@@ -155,5 +211,7 @@ in
 lib.optionalAttrs isAarch64Linux {
   omarchy-mlx-vulkan-icd = omarchyMlxVulkanIcd;
   vulkan-aurora-borealis-icd = vulkanAuroraBorealisIcd;
+  linux-aurora-kernel = linuxAuroraKernel;
+  linux-aurora-modules = linuxAuroraModules;
   omarchy-ane-tools = omarchyAneTools;
 }
