@@ -29,6 +29,7 @@ let
       pkgs.elfutils
       pkgs.llvmPackages_21.libllvm.lib
       pkgs.spirv-tools.lib
+      pkgs.systemdLibs
       pkgs.zlib
       pkgs.zstd
     ];
