@@ -112,10 +112,10 @@ let
       <driconf>
         <device>
           <application name="OnixOS Apple Silicon Compute" executable="python3.14">
-            <option name="heap_memory_percent" value="90" />
+            <option name="heap_memory_percent" value="0.90" />
           </application>
           <application name="OnixOS MLX Serve" executable="mac-pro-mlx-serve">
-            <option name="heap_memory_percent" value="90" />
+            <option name="heap_memory_percent" value="0.90" />
           </application>
         </device>
       </driconf>

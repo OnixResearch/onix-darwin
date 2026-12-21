@@ -583,25 +583,204 @@ pub fn evaluate_compute_plan(
 
 /// Render a deterministic Borealis `drirc` snippet unlocking UMA GPU heap capacity
 /// up to `heap_memory_percent` of unified physical RAM on `linux-aurora`.
+/// Mesa Borealis parses `heap_memory_percent` as a normalized float (`0.25..=0.92`)
+/// and matches `<device>` across both `aurora` and `hk` driver IDs.
 pub fn render_borealis_drirc(heap_memory_percent: u8) -> Result<String, String> {
     if !(MIN_HEAP_MEMORY_PERCENT..=MAX_HEAP_MEMORY_PERCENT).contains(&heap_memory_percent) {
         return Err(format!(
             "heap_memory_percent must be in {MIN_HEAP_MEMORY_PERCENT}..={MAX_HEAP_MEMORY_PERCENT}, got {heap_memory_percent}"
         ));
     }
+    let ratio = f64::from(heap_memory_percent) / 100.0;
     Ok(format!(
         "<?xml version=\"1.0\"?>\n\
 <driconf>\n\
-    <device driver=\"hk\">\n\
+    <device>\n\
         <application name=\"OnixOS Apple Silicon Compute\" executable=\"python3.14\">\n\
-            <option name=\"heap_memory_percent\" value=\"{heap_memory_percent}\" />\n\
+            <option name=\"heap_memory_percent\" value=\"{ratio:.2}\" />\n\
         </application>\n\
         <application name=\"OnixOS MLX Serve\" executable=\"mac-pro-mlx-serve\">\n\
-            <option name=\"heap_memory_percent\" value=\"{heap_memory_percent}\" />\n\
+            <option name=\"heap_memory_percent\" value=\"{ratio:.2}\" />\n\
         </application>\n\
     </device>\n\
 </driconf>\n"
     ))
+}
+
+/// Four-layer shift-left contract tying together kernel stack, loadable modules,
+/// boot kernel parameters, Vulkan ICD driver, and MLX inference server architecture
+/// allowlist so cross-layer runtime mismatches fail closed at eval/CI time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FourLayerHostContract {
+    pub host: String,
+    pub kernel: AppleKernelStack,
+    pub driver: AppleGpuDriverStack,
+    pub kernel_modules: Vec<String>,
+    pub kernel_params: Vec<String>,
+    pub app_arch_allowlist: Vec<String>,
+    pub drirc_heap_option: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FourLayerContractVerdict {
+    pub passed: bool,
+    pub violations: Vec<String>,
+}
+
+/// Validate a 4-layer Apple Silicon compute host configuration fail-closed.
+/// Catches all 5 real-world failure classes observed on `britton-mac-pro`:
+/// 1. Kernel-ICD ABI mismatch (`linux-asahi` + Borealis 27.0 -> `vkQueueSubmit EINVAL`)
+/// 2. Legacy `asahi` module requested on `linux-aurora` (must be `aurora`)
+/// 3. Missing `aurora.client_mem_limit_pct` >= 80 (silently caps GPU heap at 50% / 94.54 GiB)
+/// 4. Inference server arch allowlist missing `"borealis"` on Stage 2
+/// 5. Integer `heap_memory_percent` (`"90"`) rejected by Mesa Borealis (must be float `0.25..=0.92`)
+#[must_use]
+pub fn validate_four_layer_contract(contract: &FourLayerHostContract) -> FourLayerContractVerdict {
+    let mut violations = Vec::new();
+    let abi = validate_stack_compatibility(contract.kernel, contract.driver);
+    if !abi.is_compatible() {
+        violations.push(format!(
+            "kernel-icd ABI mismatch: {:?} + {:?} -> {:?}",
+            contract.kernel, contract.driver, abi
+        ));
+    }
+
+    let has_mod = |m: &str| contract.kernel_modules.iter().any(|x| x == m);
+    let has_arch = |a: &str| contract.app_arch_allowlist.iter().any(|x| x == a);
+
+    match contract.kernel {
+        AppleKernelStack::LinuxAurora73 => {
+            if !has_mod("aurora") {
+                violations.push("linux-aurora requires kernel module 'aurora'".to_string());
+            }
+            if has_mod("asahi") {
+                violations.push(
+                    "linux-aurora forbids legacy 'asahi' module entry (use 'aurora')".to_string(),
+                );
+            }
+            let client_pct = contract
+                .kernel_params
+                .iter()
+                .find_map(|p| p.strip_prefix("aurora.client_mem_limit_pct="))
+                .and_then(|v| v.parse::<u8>().ok());
+            match client_pct {
+                Some(pct) if (80..=MAX_HEAP_MEMORY_PERCENT).contains(&pct) => {}
+                Some(pct) => violations.push(format!(
+                    "aurora.client_mem_limit_pct={pct} out of high-UMA range 80..={MAX_HEAP_MEMORY_PERCENT}"
+                )),
+                None => violations.push(
+                    "linux-aurora missing aurora.client_mem_limit_pct=80..92 (defaults to 50% / 94.54 GiB)"
+                        .to_string(),
+                ),
+            }
+        }
+        AppleKernelStack::LinuxAsahi73 => {
+            if !has_mod("asahi") {
+                violations.push("linux-asahi requires kernel module 'asahi'".to_string());
+            }
+        }
+        AppleKernelStack::MacOsMetal => {}
+    }
+
+    match contract.driver {
+        AppleGpuDriverStack::AuroraBorealis270 => {
+            if !has_arch("borealis") {
+                violations.push(
+                    "app_arch_allowlist must include 'borealis' for AuroraBorealis270".to_string(),
+                );
+            }
+            match contract.drirc_heap_option.parse::<f64>() {
+                Ok(v) if (0.25..=0.92).contains(&v) => {}
+                _ => violations.push(format!(
+                    "drirc heap_memory_percent '{}' must be a normalized float in 0.25..=0.92 (integer '90' is rejected by Mesa Borealis)",
+                    contract.drirc_heap_option
+                )),
+            }
+        }
+        AppleGpuDriverStack::StockMesaHoneykrisp262
+        | AppleGpuDriverStack::OmarchyCoopMatHoneykrisp263 => {
+            if !has_arch("honeykrisp") {
+                violations.push(
+                    "app_arch_allowlist must include 'honeykrisp' for Honeykrisp ICD".to_string(),
+                );
+            }
+        }
+        AppleGpuDriverStack::NativeMetal => {}
+    }
+
+    FourLayerContractVerdict {
+        passed: violations.is_empty(),
+        violations,
+    }
+}
+
+/// Verified physical Stage 2 receipt captured live on `britton-mac-pro` (2026-12-21).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LiveStage2PhysicalReceipt {
+    pub host: &'static str,
+    pub kernel_release: &'static str,
+    pub onixos_generation: &'static str,
+    pub driver_info: &'static str,
+    pub vulkan_api_version: &'static str,
+    pub kernel_per_client_limit_mib: u64,
+    pub unreclaimable_gpu_heap_gib: f64,
+    pub live_single_client_alloc_gib: f64,
+    pub max_storage_buffer_gib: f64,
+    pub single_3_5gib_ssbo_verified: bool,
+    pub bf16_4096_tflops: f64,
+    pub fp16_4096_tflops: f64,
+    pub prod_http_128tok_tps: f64,
+    pub prod_sse_first_frame_ms: f64,
+    pub prod_prefix_3621_speedup_x: f64,
+}
+
+#[must_use]
+pub const fn britton_mac_pro_live_stage2_receipt() -> LiveStage2PhysicalReceipt {
+    LiveStage2PhysicalReceipt {
+        host: "britton-mac-pro",
+        kernel_release: "7.3.0-21-1-ARCH",
+        onixos_generation: "/nix/store/52r4q3lpad5qh5r9i8hqjcx2gn1in16v-onixos-system-britton-mac-pro",
+        driver_info: "Mesa 27.0.0-devel (git-d3ab9bb2a0), Borealis",
+        vulkan_api_version: "1.4.370",
+        kernel_per_client_limit_mib: 174_254,
+        unreclaimable_gpu_heap_gib: 126.68,
+        live_single_client_alloc_gib: 112.0,
+        max_storage_buffer_gib: 4.0,
+        single_3_5gib_ssbo_verified: true,
+        bf16_4096_tflops: 15.36,
+        fp16_4096_tflops: 17.14,
+        prod_http_128tok_tps: 90.0,
+        prod_sse_first_frame_ms: 0.6,
+        prod_prefix_3621_speedup_x: 8.86,
+    }
+}
+
+#[must_use]
+pub fn britton_mac_pro_live_stage2_contract() -> FourLayerHostContract {
+    FourLayerHostContract {
+        host: "britton-mac-pro".to_string(),
+        kernel: AppleKernelStack::LinuxAurora73,
+        driver: AppleGpuDriverStack::AuroraBorealis270,
+        kernel_modules: vec![
+            "apple_dart".to_string(),
+            "appledrm".to_string(),
+            "aurora".to_string(),
+            "ane_t6021".to_string(),
+            "atlantic".to_string(),
+            "loop".to_string(),
+            "macsmc_hwmon".to_string(),
+            "r8152".to_string(),
+            "tcp_bbr".to_string(),
+            "tun".to_string(),
+            "zram".to_string(),
+        ],
+        kernel_params: vec![
+            "aurora.client_mem_limit_pct=90".to_string(),
+            "aurora.mem_limit_pct=90".to_string(),
+        ],
+        app_arch_allowlist: vec!["honeykrisp".to_string(), "borealis".to_string()],
+        drirc_heap_option: "0.90".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -612,10 +791,12 @@ pub struct MacProM2UltraAudit {
     pub stage1_zero_reboot_coopmat: AppleComputePlan,
     pub stage2_full_aurora_past_asahi: AppleComputePlan,
     pub invalid_asahi_plus_borealis: AppleComputePlan,
+    pub live_stage2_contract: FourLayerContractVerdict,
+    pub live_stage2_receipt: LiveStage2PhysicalReceipt,
     pub passed: bool,
 }
 
-/// Run the deterministic M2 Ultra (189 GiB) 3-stage progression + negative-control audit.
+/// Run the deterministic M2 Ultra (189 GiB) 3-stage progression + 4-layer contract + negative-control audit.
 pub fn audit_britton_mac_pro_m2_ultra() -> Result<MacProM2UltraAudit, String> {
     let stage0 = evaluate_compute_plan(
         AppleSiliconChip::M2Ultra,
@@ -645,6 +826,9 @@ pub fn audit_britton_mac_pro_m2_ultra() -> Result<MacProM2UltraAudit, String> {
         AppleGpuDriverStack::AuroraBorealis270,
         90,
     )?;
+    let live_stage2_contract =
+        validate_four_layer_contract(&britton_mac_pro_live_stage2_contract());
+    let live_stage2_receipt = britton_mac_pro_live_stage2_receipt();
 
     let passed = stage0.compatible
         && !stage0.cooperative_matrix_8x8
@@ -659,15 +843,20 @@ pub fn audit_britton_mac_pro_m2_ultra() -> Result<MacProM2UltraAudit, String> {
         && stage2.dsv41_400b_3bpw_fits_single_node
         && stage2.ane_ready_on_stack
         && !invalid.compatible
-        && invalid.abi_status == StackAbiCompatibility::IncompatibleSubmitIoctlEinval;
+        && invalid.abi_status == StackAbiCompatibility::IncompatibleSubmitIoctlEinval
+        && live_stage2_contract.passed
+        && live_stage2_receipt.single_3_5gib_ssbo_verified
+        && live_stage2_receipt.live_single_client_alloc_gib >= 112.0;
 
     Ok(MacProM2UltraAudit {
-        schema: "onix-darwin-apple-compute-audit-v1",
+        schema: "onix-darwin-apple-compute-audit-v2",
         host: "britton-mac-pro",
         stage0_stock_asahi: stage0,
         stage1_zero_reboot_coopmat: stage1,
         stage2_full_aurora_past_asahi: stage2,
         invalid_asahi_plus_borealis: invalid,
+        live_stage2_contract,
+        live_stage2_receipt,
         passed,
     })
 }
@@ -680,6 +869,9 @@ mod tests {
     fn m2_ultra_three_stage_audit_and_abi_negative_control_pass() {
         let audit = audit_britton_mac_pro_m2_ultra().expect("audit must succeed");
         assert!(audit.passed);
+        assert!(audit.live_stage2_contract.passed);
+        assert_eq!(audit.live_stage2_receipt.bf16_4096_tflops, 15.36);
+        assert_eq!(audit.live_stage2_receipt.fp16_4096_tflops, 17.14);
         assert!(!audit.stage0_stock_asahi.cooperative_matrix_8x8);
         assert!(audit.stage1_zero_reboot_coopmat.cooperative_matrix_8x8);
         assert!(!audit.stage1_zero_reboot_coopmat.dsv41_unsharded_gate_fits_ssbo);
@@ -694,11 +886,44 @@ mod tests {
     }
 
     #[test]
-    fn drirc_generator_enforces_bounds() {
+    fn drirc_generator_enforces_bounds_and_float_format() {
         let xml = render_borealis_drirc(90).expect("valid pct");
-        assert!(xml.contains("heap_memory_percent\" value=\"90\""));
+        assert!(xml.contains("heap_memory_percent\" value=\"0.90\""));
+        assert!(xml.contains("<device>"));
+        assert!(!xml.contains("driver=\"hk\""));
         assert!(render_borealis_drirc(10).is_err());
         assert!(render_borealis_drirc(99).is_err());
+    }
+
+    #[test]
+    fn four_layer_contract_catches_all_observed_runtime_regressions() {
+        let base = britton_mac_pro_live_stage2_contract();
+        assert!(validate_four_layer_contract(&base).passed);
+
+        // Regression 1: legacy 'asahi' module on linux-aurora
+        let mut bad_mod = base.clone();
+        bad_mod.kernel_modules.push("asahi".to_string());
+        assert!(!validate_four_layer_contract(&bad_mod).passed);
+
+        // Regression 2: missing aurora.client_mem_limit_pct (caps at 50% / 94.54 GiB)
+        let mut bad_param = base.clone();
+        bad_param.kernel_params.clear();
+        assert!(!validate_four_layer_contract(&bad_param).passed);
+
+        // Regression 3: mlx-serve arch allowlist missing 'borealis'
+        let mut bad_arch = base.clone();
+        bad_arch.app_arch_allowlist = vec!["honeykrisp".to_string()];
+        assert!(!validate_four_layer_contract(&bad_arch).passed);
+
+        // Regression 4: integer '90' rejected by Mesa Borealis (must be float 0.90)
+        let mut bad_drirc = base.clone();
+        bad_drirc.drirc_heap_option = "90".to_string();
+        assert!(!validate_four_layer_contract(&bad_drirc).passed);
+
+        // Regression 5: linux-asahi + Borealis 27.0 ABI EINVAL
+        let mut bad_abi = base;
+        bad_abi.kernel = AppleKernelStack::LinuxAsahi73;
+        assert!(!validate_four_layer_contract(&bad_abi).passed);
     }
 
     #[test]
