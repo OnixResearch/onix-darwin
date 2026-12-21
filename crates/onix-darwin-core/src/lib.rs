@@ -4,6 +4,7 @@
 //! PNG/icon/curtain codecs, display-ctl client, and simhid protocol helpers
 //! for `onix-darwin`.
 
+pub mod apple_compute;
 pub mod display_ctl;
 pub mod image;
 pub mod proto;

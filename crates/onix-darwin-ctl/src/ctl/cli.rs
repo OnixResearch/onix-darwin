@@ -7,6 +7,7 @@ use std::env;
 use serde_json::{Value, json};
 
 use crate::VERSION;
+use crate::ctl::apple_compute::cmd_apple_compute;
 use crate::ctl::aspen_lease::cmd_aspen_lease;
 use crate::ctl::mcp::serve_stdio;
 use crate::ctl::registry::{build_backend, discover_devices, select_backend};
@@ -16,13 +17,13 @@ use crate::ctl::{BACKEND_NAMES, BackendError, BackendOptions, DeviceBackend};
 
 const TOP_HELP: &str = "\
 usage: onix-darwin-ctl [-h] [--version]
-                       {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,aspen-lease,mcp-serve}
+                       {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,aspen-lease,apple-compute,mcp-serve}
                        ...
 
 Unified Apache-2.0 DeviceBackend control plane and MCP server for onix-darwin
 
 positional arguments:
-  {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,aspen-lease,mcp-serve}
+  {devices,select,capabilities,apps,screenshot,input,check-tcc,vault-inspect,aspen-lease,apple-compute,mcp-serve}
     devices             Auto-discover available backends on current host/arch/sockets
     select              Deterministically select a backend (`auto` or explicit)
     capabilities        Print structured capability matrix for a backend
@@ -32,6 +33,7 @@ positional arguments:
     check-tcc           Query macOS TCC permissions via remote-mac onix-ios-window-host
     vault-inspect       Inspect BYO Apple asset vault, manifest, or IPA
     aspen-lease         Apple Secure Enclave onix.mesh.lease.v1 & aspen_quorum_auth bridge
+    apple-compute       Apple Silicon compute preflight, kernel-ICD ABI guard & Borealis drirc
     mcp-serve           Run stdio JSON-RPC 2.0 MCP server exposing unified backend tools
 
 options:
@@ -1318,6 +1320,7 @@ pub fn run(args: &[String]) -> i32 {
         "check-tcc" => cmd_check_tcc(&args[1..]),
         "vault-inspect" => cmd_vault_inspect(&args[1..]),
         "aspen-lease" => cmd_aspen_lease(&args[1..]),
+        "apple-compute" => cmd_apple_compute(&args[1..]),
         "mcp-serve" => cmd_mcp_serve(&args[1..]),
         other => {
             eprintln!("onix-darwin-ctl: error: invalid choice: '{other}'");

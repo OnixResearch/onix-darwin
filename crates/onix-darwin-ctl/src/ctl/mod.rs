@@ -2,6 +2,7 @@
 
 //! Unified Apache-2.0 `DeviceBackend` control plane and MCP server for `onix-darwin-ctl`.
 
+pub mod apple_compute;
 pub mod aspen_lease;
 pub mod cli;
 pub mod codec;

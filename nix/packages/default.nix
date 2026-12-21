@@ -148,3 +148,4 @@ in
 // optionalImportWithM2v ./x86sim-source.nix
 // optionalImport ./hakios.nix
 // optionalImport ./onix-ios-direct-exec.nix
+// optionalImport ./apple-silicon-compute.nix

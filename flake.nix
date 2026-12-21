@@ -122,6 +122,7 @@
         x86sim = optionalModule ./nix/modules/x86sim.nix;
         vphone = optionalModule ./nix/modules/vphone.nix;
         apple-vault = optionalModule ./nix/modules/apple-vault.nix;
+        apple-silicon-compute = optionalModule ./nix/modules/apple-silicon-compute.nix;
         onix-ios = optionalModule ./nix/modules/onix-ios.nix;
       };
 
