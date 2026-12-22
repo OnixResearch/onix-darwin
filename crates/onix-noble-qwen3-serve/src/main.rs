@@ -352,6 +352,10 @@ fn main() -> Result<(), String> {
         engine: Mutex::new(engine),
         last_decode_tok_s: Mutex::new(0.0),
     });
+    if std::env::var("NOBLE_PROFILE").is_ok() {
+        state.engine.lock().expect("engine lock").profile_breakdown()?;
+        return Ok(());
+    }
     let listener = TcpListener::bind(&bind).map_err(|e| format!("bind {bind}: {e}"))?;
     for stream in listener.incoming().flatten() {
         let _ = stream.set_nodelay(true);
