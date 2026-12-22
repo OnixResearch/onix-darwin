@@ -22,18 +22,21 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_COOPMAT_32X32,
     NFAT_ARCH_BOREALIS_COOPMAT_8X8, NFAT_ARCH_BOREALIS_COOPMAT_Q4, NFAT_ARCH_BOREALIS_EMBED_Q4,
     NFAT_ARCH_BOREALIS_GQA_ATTN_DECODE, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64,
-    NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4, NFAT_ARCH_BOREALIS_MOE_Q4_GEMV_UVEC4_BF16,
-    NFAT_ARCH_BOREALIS_MOE_TOPK_ROUTER_F32, NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4,
+    NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
+    NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE, NFAT_ARCH_BOREALIS_MOE_Q4_GEMV_UVEC4_BF16,
+    NFAT_ARCH_BOREALIS_MOE_TOPK_ROUTER_F32, NFAT_ARCH_BOREALIS_Q2_GEMV_UVEC4_BF16,
+    NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4, NFAT_ARCH_BOREALIS_Q4_GEMM_PREFILL4_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_GEMV_BF16, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_16LANE,
     NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_2ROW, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_32LANE,
     NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_4ROW, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE,
-    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW, NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV,
-    NFAT_ARCH_BOREALIS_RMSNORM_BF16, NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16,
-    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16, NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16,
-    NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128, NFAT_ARCH_BOREALIS_SWIGLU, SYM_AMX_V2_INT4_LUT,
-    SYM_AMX_V2_XNOR_1BIT,
+    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW, NFAT_ARCH_BOREALIS_Q8_GEMV_BF16,
+    NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV, NFAT_ARCH_BOREALIS_RMSNORM_BF16,
+    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16, NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16,
+    NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16, NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128,
+    NFAT_ARCH_BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32, NFAT_ARCH_BOREALIS_SWIGLU,
+    NFAT_ARCH_BOREALIS_TERNARY158_GEMV_UVEC4_BF16, SYM_AMX_V2_INT4_LUT, SYM_AMX_V2_XNOR_1BIT,
 };
 use serde::Serialize;
 
@@ -210,7 +213,7 @@ pub fn admit_noble_bundle(bundle_dir: &Path) -> Result<AdmittedNobleBundle, Stri
         ));
     }
 
-    // 4. Extract & BLAKE3-verify all 29 Borealis SPIR-V 1.5 slices (arch_id = 6..=34)
+    // 4. Extract & BLAKE3-verify all 35 Borealis SPIR-V 1.5 slices (arch_id = 6..=40)
     let arch_ids = [
         NFAT_ARCH_BOREALIS_COOPMAT_8X8,
         NFAT_ARCH_BOREALIS_COOPMAT_32X32,
@@ -241,6 +244,12 @@ pub fn admit_noble_bundle(bundle_dir: &Path) -> Result<AdmittedNobleBundle, Stri
         NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128,
         NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64,
         NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16,
+        NFAT_ARCH_BOREALIS_Q2_GEMV_UVEC4_BF16,
+        NFAT_ARCH_BOREALIS_TERNARY158_GEMV_UVEC4_BF16,
+        NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE,
+        NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128,
+        NFAT_ARCH_BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32,
+        NFAT_ARCH_BOREALIS_Q8_GEMV_BF16,
     ];
     let mut spirv_by_arch = BTreeMap::new();
     let mut shaders = Vec::with_capacity(arch_ids.len());
@@ -400,4 +409,109 @@ fn run_aarch64_amx_wx_self_test(npkg_bytes: &[u8]) -> Result<(bool, i64, i64), S
 #[cfg(not(target_arch = "aarch64"))]
 fn run_aarch64_amx_wx_self_test(_npkg_bytes: &[u8]) -> Result<(bool, i64, i64), String> {
     Ok((false, 0, 0))
+}
+
+/// Phase 4: Fail-closed live `.npkg` v3 verification & W^X RX Apple AMX v2 execution tool runtime.
+///
+/// Accepts either `None` (verify + execute the admitted bundle's `.npkg` v3) or `Some(bytes)`
+/// (an untrusted candidate `.npkg` v3 supplied over HTTP). Runs full `#![no_std]` `NoStdLeanKernel`
+/// CIC replay + SP 800-208 LMS verification before sealing W^X RX memory. Rejects any tampered or
+/// unproven payload fail-closed (`Err`).
+pub fn verify_and_exec_npkg_v3(
+    bundle_dir: &Path,
+    candidate_npkg: Option<&[u8]>,
+    op: &str,
+) -> Result<serde_json::Value, String> {
+    let default_npkg;
+    let npkg_bytes: &[u8] = if let Some(cand) = candidate_npkg {
+        cand
+    } else {
+        default_npkg = std::fs::read(bundle_dir.join("noble_qwen3_m2_ultra.npkg"))
+            .map_err(|e| format!("read .npkg v3: {e}"))?;
+        &default_npkg
+    };
+    let base_ndjson = std::fs::read(bundle_dir.join("base_checkpoint.ndjson"))
+        .map_err(|e| format!("read base_checkpoint.ndjson: {e}"))?;
+    let pk_bytes = std::fs::read(bundle_dir.join("lms_pubkey.bin"))
+        .map_err(|e| format!("read lms_pubkey.bin: {e}"))?;
+    let sig_bytes = std::fs::read(bundle_dir.join("lms_sig.bin"))
+        .map_err(|e| format!("read lms_sig.bin: {e}"))?;
+    let lut_pin = read_32(&bundle_dir.join("lut_meaning_pin.bin"))?;
+    let xnor_pin = read_32(&bundle_dir.join("xnor_meaning_pin.bin"))?;
+
+    let limits = KernelCheckLimits {
+        max_steps: 40_000_000,
+        max_depth: 512,
+        max_expr_nodes: 2_000_000,
+        max_decls: 100_000,
+    };
+    let checkpoint = checkpoint_base_env(
+        &base_ndjson,
+        BaseCheckpointRoots::AllDeclsInDag,
+        64 * 1024 * 1024,
+        &limits,
+    )
+    .map_err(|e| format!("checkpoint Lean 4.35 base env: {e}"))?;
+    let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| format!("parse LMS pubkey: {e}"))?;
+    let sig = LmsSignature::from_bytes(&sig_bytes).map_err(|e| format!("parse LMS sig: {e}"))?;
+
+    let isa = NpkgCoreIsaProfile::Aarch64Neon.as_str().to_string();
+    let mut stmts = BTreeMap::new();
+    stmts.insert((isa.clone(), SYM_AMX_V2_INT4_LUT.to_string()), mk_amx_valid_stmt(AMX_V2_LUT_CODE_DEF));
+    stmts.insert((isa.clone(), SYM_AMX_V2_XNOR_1BIT.to_string()), mk_amx_valid_stmt(AMX_V2_XNOR_CODE_DEF));
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        (isa.clone(), SYM_AMX_V2_INT4_LUT.to_string()),
+        DeltaCodeBinding {
+            code_def: AMX_V2_LUT_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::ChunkedListU8,
+            meaning_closure_blake3: lut_pin,
+        },
+    );
+    bindings.insert(
+        (isa, SYM_AMX_V2_XNOR_1BIT.to_string()),
+        DeltaCodeBinding {
+            code_def: AMX_V2_XNOR_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::ChunkedListU8,
+            meaning_closure_blake3: xnor_pin,
+        },
+    );
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits,
+    };
+    let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+        pubkey: &pk,
+        signature: &sig,
+        custody: ReleaseKeyCustodyProfile::ProductionRelease,
+    };
+
+    let t_verify = Instant::now();
+    let admitted = verify_npkg_v3_and_admit(npkg_bytes, &auth, &policy)
+        .map_err(|e| format!("REJECTED fail-closed by NoStdLeanKernel/LMS: {e}"))?;
+    let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
+    let view = admitted.view();
+    if !(view.admitted() && view.spec_verified() && view.code_bound() && view.authenticated()) {
+        return Err("REJECTED fail-closed: incomplete .npkg v3 admission flags".into());
+    }
+
+    let t_exec = Instant::now();
+    let (executed, lut_err, xnor_err) = run_aarch64_amx_wx_self_test(npkg_bytes)?;
+    let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(serde_json::json!({
+        "admitted": true,
+        "op": op,
+        "npkg_v3_bytes": npkg_bytes.len(),
+        "npkg_v3_blake3": blake3::hash(npkg_bytes).to_hex().to_string(),
+        "lean4_replay_ms": (verify_ms * 100.0).round() / 100.0,
+        "replayed_symbols": view.replayed_symbol_count(),
+        "wx_rx_executed": executed,
+        "exec_ms": (exec_ms * 1000.0).round() / 1000.0,
+        "amx_int4_lut_max_abs_err": lut_err,
+        "amx_xnor_1bit_max_abs_err": xnor_err
+    }))
 }
