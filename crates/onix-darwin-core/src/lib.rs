@@ -10,6 +10,7 @@ pub mod apple_amx_quant;
 pub mod apple_compute;
 pub mod display_ctl;
 pub mod image;
+pub mod noble_npkg_amx;
 pub mod proto;
 pub mod sfbr;
 pub mod simhid;
