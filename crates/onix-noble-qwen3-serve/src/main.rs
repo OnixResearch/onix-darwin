@@ -18,12 +18,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::admit::{admit_noble_bundle, NobleAdmissionAttestation};
-use crate::qwen3::NobleQwen3Engine;
-use crate::tokenizer::{BpeTokenizer, EOS_ID, IM_END_ID};
+use crate::qwen3::{ModelConfig, NobleQwen3Engine};
+use crate::tokenizer::BpeTokenizer;
 
 struct AppState {
     model_id: String,
     device_name: String,
+    model_config: ModelConfig,
+    stop_token_ids: Vec<u32>,
     attestation: NobleAdmissionAttestation,
     tokenizer: BpeTokenizer,
     engine: Mutex<NobleQwen3Engine>,
@@ -97,8 +99,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let last_tps = *state.last_decode_tok_s.lock().expect("tps lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + NFAT v3 SPIR-V 1.5, zero Python/MLX/llama.cpp)",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 29-shader generic NFAT v3 SPIR-V 1.5, zero Python/MLX/llama.cpp)",
                 "model_id": state.model_id,
+                "model_config": state.model_config,
                 "vulkan_device": state.device_name,
                 "attestation": state.attestation,
                 "live_telemetry": {
@@ -174,7 +177,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let mut pos = prompt_len;
             let t_dec = Instant::now();
             for step in 0..max_tokens {
-                if cur_tok == IM_END_ID || cur_tok == EOS_ID {
+                if state.stop_token_ids.contains(&cur_tok) {
                     break;
                 }
                 gen_ids.push(cur_tok);
@@ -265,10 +268,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 fn main() -> Result<(), String> {
     let mut bundle_dir = PathBuf::from("/var/lib/noble-qwen3-serve/bundle");
     let mut model_dir = PathBuf::from("/nix/store/7ycvwdnzvlar60l66sw8i9dms4czkcl9-mlx-review-assets/model");
+    let mut tokenizer_path: Option<PathBuf> = None;
     let mut bind = "127.0.0.1:13306".to_string();
     let mut model_id = "noble/qwen3-4b-4bit".to_string();
     let mut max_seq = 1024usize;
     let mut prompt_once: Option<String> = None;
+    let mut max_gen_once = 96usize;
+    let mut profile_mode = std::env::var("NOBLE_PROFILE").is_ok();
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -276,23 +282,27 @@ fn main() -> Result<(), String> {
         match args[i].as_str() {
             "--bundle-dir" => { i += 1; bundle_dir = PathBuf::from(&args[i]); }
             "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
+            "--tokenizer-path" => { i += 1; tokenizer_path = Some(PathBuf::from(&args[i])); }
             "--bind" => { i += 1; bind = args[i].clone(); }
             "--model-id" => { i += 1; model_id = args[i].clone(); }
             "--max-seq" => { i += 1; max_seq = args[i].parse().map_err(|e| format!("max-seq: {e}"))?; }
             "--prompt" => { i += 1; prompt_once = Some(args[i].clone()); }
+            "--max-tokens" => { i += 1; max_gen_once = args[i].parse().map_err(|e| format!("max-tokens: {e}"))?; }
+            "--profile" => { profile_mode = true; }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
     }
 
-    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & NFAT v3 admission...");
+    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 29-shader NFAT v3 admission...");
     let admitted = admit_noble_bundle(&bundle_dir)?;
     eprintln!(
-        "[onix-noble-qwen3-serve] ADMITTED: npkg={}B (b3={}) nfat3={}B (b3={}) lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
+        "[onix-noble-qwen3-serve] ADMITTED: npkg={}B (b3={}) nfat3={}B (b3={}) shaders={} lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
         admitted.attestation.npkg_v3_bytes,
         &admitted.attestation.npkg_v3_blake3[..16],
         admitted.attestation.nfat_v3_bytes,
         &admitted.attestation.nfat_v3_blake3[..16],
+        admitted.attestation.shaders.len(),
         admitted.attestation.lean4_replay_ms,
         admitted.attestation.lean4_replayed_symbols,
         admitted.attestation.tamper_self_test_rejected,
@@ -301,11 +311,25 @@ fn main() -> Result<(), String> {
         admitted.attestation.amx_wx_xnor_1bit_max_abs_err,
     );
 
-    eprintln!("[onix-noble-qwen3-serve] Step 2/3: Loading BPE tokenizer & 2.28 GB Qwen3-4B-4bit safetensors directly into Borealis Vulkan GPU...");
-    let tokenizer = BpeTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
+    let tok_file = tokenizer_path.unwrap_or_else(|| model_dir.join("tokenizer.json"));
+    eprintln!(
+        "[onix-noble-qwen3-serve] Step 2/3: Loading BPE tokenizer ({}) & model ({}) directly into Borealis Vulkan GPU...",
+        tok_file.display(),
+        model_dir.display()
+    );
+    let tokenizer = BpeTokenizer::from_file(&tok_file)?;
     let engine = NobleQwen3Engine::load(&model_dir, &admitted, max_seq)?;
     let device_name = engine.vk.device_name.clone();
-    eprintln!("[onix-noble-qwen3-serve] GPU READY: device=\"{device_name}\" max_seq={max_seq}");
+    let model_config = engine.config.clone();
+    let stop_token_ids = tokenizer.stop_token_ids(&model_config.eos_token_ids);
+    eprintln!(
+        "[onix-noble-qwen3-serve] GPU READY: device=\"{device_name}\" max_seq={max_seq} stop_ids={stop_token_ids:?}"
+    );
+
+    if profile_mode {
+        engine.profile_breakdown()?;
+        return Ok(());
+    }
 
     if let Some(user_prompt) = prompt_once {
         let formatted = tokenizer.format_chat(&[("user".to_string(), user_prompt)], true);
@@ -315,12 +339,12 @@ fn main() -> Result<(), String> {
         let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
         let mut gen_ids = Vec::new();
-        for (step, pos) in (0..64).zip(ids.len()..) {
-            if tok == IM_END_ID || tok == EOS_ID {
+        for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
+            if stop_token_ids.contains(&tok) {
                 break;
             }
             gen_ids.push(tok);
-            if step + 1 >= 64 || pos >= max_seq {
+            if step + 1 >= max_gen_once || pos >= max_seq {
                 break;
             }
             tok = engine.decode_step(tok, pos)?;
@@ -332,7 +356,11 @@ fn main() -> Result<(), String> {
             0.0
         };
         println!(
-            "NOBLE_QWEN3_ONCE: prompt={}t ({:.1}ms) gen={}t ({:.2} tok/s) dispatches={}\nREPLY: {}",
+            "NOBLE_GENERIC_ONCE: model={} ({}L/H={}/I={}) prompt={}t ({:.1}ms) gen={}t ({:.2} tok/s) dispatches={}\nREPLY: {}",
+            model_id,
+            model_config.num_hidden_layers,
+            model_config.hidden_size,
+            model_config.intermediate_size,
             ids.len(),
             pf_ms,
             gen_ids.len(),
@@ -347,15 +375,13 @@ fn main() -> Result<(), String> {
     let state = Arc::new(AppState {
         model_id,
         device_name,
+        model_config,
+        stop_token_ids,
         attestation: admitted.attestation,
         tokenizer,
         engine: Mutex::new(engine),
         last_decode_tok_s: Mutex::new(0.0),
     });
-    if std::env::var("NOBLE_PROFILE").is_ok() {
-        state.engine.lock().expect("engine lock").profile_breakdown()?;
-        return Ok(());
-    }
     let listener = TcpListener::bind(&bind).map_err(|e| format!("bind {bind}: {e}"))?;
     for stream in listener.incoming().flatten() {
         let _ = stream.set_nodelay(true);

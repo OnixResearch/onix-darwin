@@ -114,7 +114,36 @@ impl BpeTokenizer {
         })
     }
 
+    pub fn stop_token_ids(&self, config_eos: &[u32]) -> Vec<u32> {
+        let mut stops: Vec<u32> = config_eos.to_vec();
+        for name in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"] {
+            if let Some(&id) = self.vocab.get(name)
+                && !stops.contains(&id)
+            {
+                stops.push(id);
+            }
+        }
+        if stops.is_empty() {
+            stops.push(IM_END_ID);
+            stops.push(EOS_ID);
+        }
+        stops
+    }
+
     pub fn format_chat(&self, messages: &[(String, String)], disable_thinking: bool) -> String {
+        if self.vocab.contains_key("<|start_header_id|>") && !self.vocab.contains_key("<|im_start|>") {
+            // Llama-3 chat template
+            let mut out = String::from("<|begin_of_text|>");
+            for (role, content) in messages {
+                out.push_str("<|start_header_id|>");
+                out.push_str(role);
+                out.push_str("<|end_header_id|>\n\n");
+                out.push_str(content);
+                out.push_str("<|eot_id|>");
+            }
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            return out;
+        }
         let mut out = String::new();
         for (role, content) in messages {
             out.push_str("<|im_start|>");
@@ -124,7 +153,7 @@ impl BpeTokenizer {
             out.push_str("<|im_end|>\n");
         }
         out.push_str("<|im_start|>assistant\n");
-        if disable_thinking {
+        if disable_thinking && self.vocab.contains_key("<think>") {
             out.push_str("<think>\n\n</think>\n\n");
         }
         out
@@ -159,34 +188,112 @@ impl BpeTokenizer {
     }
 
     fn encode_plain_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
-        // Lightweight Qwen2/3-compatible pre-tokenization: split on newlines and leading-space words
-        let bytes = chunk.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let start = i;
-            if bytes[i] == b'\n' || bytes[i] == b'\r' {
-                i += 1;
-                while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
-                    i += 1;
+        // Exact Qwen2/Qwen3/Llama-3 GPT-2 regex pre-tokenizer:
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+        let chars: Vec<(usize, char)> = chunk.char_indices().collect();
+        let n = chars.len();
+        let mut idx = 0usize;
+        while idx < n {
+            let start_byte = chars[idx].0;
+            let c0 = chars[idx].1;
+
+            // Branch 1: English contractions (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if c0 == '\'' && idx + 1 < n {
+                let c1 = chars[idx + 1].1.to_ascii_lowercase();
+                if matches!(c1, 's' | 't' | 'm' | 'd') {
+                    let end_byte = if idx + 2 < n { chars[idx + 2].0 } else { chunk.len() };
+                    self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                    idx += 2;
+                    continue;
                 }
-            } else {
-                if bytes[i] == b' ' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                        i += 1;
+                if idx + 2 < n {
+                    let c2 = chars[idx + 2].1.to_ascii_lowercase();
+                    if matches!((c1, c2), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
+                        let end_byte = if idx + 3 < n { chars[idx + 3].0 } else { chunk.len() };
+                        self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                        idx += 3;
+                        continue;
                     }
-                } else if i < bytes.len() && bytes[i].is_ascii_digit() {
-                    // Qwen BPE splits digits individually!
-                    i += 1;
-                } else if i < bytes.len() {
-                    // UTF-8 char or punctuation
-                    let ch = chunk[i..].chars().next().unwrap_or(' ');
-                    i += ch.len_utf8();
                 }
             }
-            self.bpe_word(&bytes[start..i], out);
+
+            // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
+            if c0.is_alphabetic() {
+                idx += 1;
+                while idx < n && chars[idx].1.is_alphabetic() {
+                    idx += 1;
+                }
+                let end_byte = if idx < n { chars[idx].0 } else { chunk.len() };
+                self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                continue;
+            }
+            if c0 != '\r'
+                && c0 != '\n'
+                && !c0.is_numeric()
+                && idx + 1 < n
+                && chars[idx + 1].1.is_alphabetic()
+            {
+                idx += 2;
+                while idx < n && chars[idx].1.is_alphabetic() {
+                    idx += 1;
+                }
+                let end_byte = if idx < n { chars[idx].0 } else { chunk.len() };
+                self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                continue;
+            }
+
+            // Branch 3: \p{N} (single digit, NEVER swallows a leading space!)
+            if c0.is_numeric() {
+                idx += 1;
+                let end_byte = if idx < n { chars[idx].0 } else { chunk.len() };
+                self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                continue;
+            }
+
+            // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+            let is_punct = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+            if is_punct(c0) || (c0 == ' ' && idx + 1 < n && is_punct(chars[idx + 1].1)) {
+                if c0 == ' ' {
+                    idx += 1;
+                }
+                while idx < n && is_punct(chars[idx].1) {
+                    idx += 1;
+                }
+                while idx < n && matches!(chars[idx].1, '\r' | '\n') {
+                    idx += 1;
+                }
+                let end_byte = if idx < n { chars[idx].0 } else { chunk.len() };
+                self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                continue;
+            }
+
+            // Branch 5 & 6 & 7: whitespace (`\s*[\r\n]+`, `\s+(?!\S)`, `\s+`)
+            if c0.is_whitespace() {
+                let mut ws_end = idx;
+                let mut last_nl = None;
+                while ws_end < n && chars[ws_end].1.is_whitespace() {
+                    if matches!(chars[ws_end].1, '\r' | '\n') {
+                        last_nl = Some(ws_end + 1);
+                    }
+                    ws_end += 1;
+                }
+                if let Some(nl_end) = last_nl {
+                    idx = nl_end;
+                } else if ws_end - idx > 1 && ws_end < n {
+                    // `\s+(?!\S)`: leave one space to attach to the next token if possible
+                    idx = ws_end - 1;
+                } else {
+                    idx = ws_end;
+                }
+                let end_byte = if idx < n { chars[idx].0 } else { chunk.len() };
+                self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
+                continue;
+            }
+
+            // Fallback single character
+            idx += 1;
+            let end_byte = if idx < n { chars[idx].0 } else { chunk.len() };
+            self.bpe_word(&chunk.as_bytes()[start_byte..end_byte], out);
         }
     }
 
