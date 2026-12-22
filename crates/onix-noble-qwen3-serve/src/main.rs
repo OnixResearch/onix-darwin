@@ -8,6 +8,7 @@ mod admit;
 mod qwen3;
 mod tokenizer;
 mod vulkan;
+mod wave100x;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -33,6 +34,7 @@ struct AppState {
     tokenizer: BpeTokenizer,
     engine: Mutex<NobleQwen3Engine>,
     draft_engine: Option<Mutex<NobleQwen3Engine>>,
+    suffix_spec_enabled: bool,
     last_decode_tok_s: Mutex<f64>,
     last_spec_accepted: Mutex<f64>,
 }
@@ -109,18 +111,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
     match (method, path) {
         ("GET", "/health") | ("GET", "/noble/attestation") => {
-            let (toks, disps) = {
+            let (toks, disps, rc_entries, rc_hits, rc_hit_toks) = {
                 let eng = state.engine.lock().expect("engine lock");
+                let (e, h, ht) = eng.radix_cache_stats();
                 (
                     eng.total_tokens.load(Ordering::Relaxed),
                     eng.total_noble_dispatches.load(Ordering::Relaxed),
+                    e,
+                    h,
+                    ht,
                 )
             };
             let last_tps = *state.last_decode_tok_s.lock().expect("tps lock");
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 35-shader Universal NFAT v3 SPIR-V 1.5, MoE + SpecDecode + Q4-KV + Verified Tool + RLVR)",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 42-shader Universal NFAT v3 SPIR-V 1.5, Fused 2-Dispatch MoE + Continuous Batching + Radix Q4-KV + Suffix SpecDecode + Q2-MoE + Verified Tool + RLVR)",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
                 "draft_model_config": state.draft_config,
@@ -131,7 +137,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "total_noble_shader_dispatches": disps,
                     "last_decode_tok_s": (last_tps * 100.0).round() / 100.0,
                     "last_spec_mean_accepted": last_acc,
-                    "speculative_decoding_active": state.draft_engine.is_some()
+                    "speculative_decoding_active": state.draft_engine.is_some() || state.suffix_spec_enabled,
+                    "suffix_spec_enabled": state.suffix_spec_enabled,
+                    "radix_kv_entries": rc_entries,
+                    "radix_kv_hits": rc_hits,
+                    "radix_kv_hit_tokens": rc_hit_toks
                 }
             });
             write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
@@ -192,6 +202,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Err(e) => write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string()),
             }
         }
+        ("POST", "/v1/noble/bench-batch") => {
+            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let prompt = req_json["prompt"]
+                .as_str()
+                .unwrap_or("Write a concise Rust fn fib(n: u32) -> u64.");
+            let steps = req_json["decode_steps"].as_u64().unwrap_or(24).clamp(8, 64) as usize;
+            let formatted = state.tokenizer.format_chat(&[("user".to_string(), prompt.to_string())], true);
+            let ids = state.tokenizer.encode(&formatted);
+            let eng = state.engine.lock().expect("engine lock");
+            match eng.bench_continuous_batch(&ids, steps) {
+                Ok(res) => write_http(&mut stream, "200 OK", "application/json", &res.to_string()),
+                Err(e) => write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string()),
+            }
+        }
         ("POST", "/v1/noble/autotune") => {
             let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
             let prompt = req_json["prompt"]
@@ -216,7 +240,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             };
             let max_tokens = req_json["max_tokens"].as_u64().unwrap_or(128).clamp(1, 1024) as usize;
             let stream_mode = req_json["stream"].as_bool().unwrap_or(false);
-            let use_spec = req_json["speculative"].as_bool().unwrap_or(true) && state.draft_engine.is_some();
+            let use_spec = req_json["speculative"].as_bool().unwrap_or(true);
+            let use_cache = req_json["prefix_cache"].as_bool().unwrap_or(true);
             let mut msgs: Vec<(String, String)> = Vec::new();
             if let Some(arr) = req_json["messages"].as_array() {
                 for m in arr {
@@ -243,10 +268,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
             let eng = state.engine.lock().expect("engine lock");
             let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
-            let (gen_ids, prefill_ms, dec_tps, mean_spec_acc) = if use_spec && !stream_mode {
-                let draft = state.draft_engine.as_ref().expect("draft").lock().expect("draft lock");
+            let (gen_ids, prefill_ms, prefix_hit_toks, dec_tps, mean_spec_acc) = if use_spec && !stream_mode && let Some(ref draft_mtx) = state.draft_engine {
+                let draft = draft_mtx.lock().expect("draft lock");
                 match eng.speculative_generate(&draft, &prompt_ids, max_tokens, &state.stop_token_ids) {
-                    Ok((ids, stats)) => (ids, stats.prefill_ms, stats.decode_tok_s, stats.mean_accepted_per_step),
+                    Ok((ids, stats)) => (ids, stats.prefill_ms, stats.prefix_cache_hit_tokens, stats.decode_tok_s, stats.mean_accepted_per_step),
+                    Err(e) => {
+                        write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
+                        return;
+                    }
+                }
+            } else if use_spec && !stream_mode && state.suffix_spec_enabled && eng.config.kv_quant_q4 {
+                match eng.suffix_speculative_generate(&prompt_ids, max_tokens, &state.stop_token_ids, use_cache) {
+                    Ok((ids, stats)) => (ids, stats.prefill_ms, stats.prefix_cache_hit_tokens, stats.decode_tok_s, stats.mean_accepted_per_step),
                     Err(e) => {
                         write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
                         return;
@@ -254,7 +287,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             } else {
                 let t_prefill = Instant::now();
-                let first_tok = match eng.prefill_and_sample(&prompt_ids) {
+                let (first_tok, hit_toks) = match eng.prefill_and_sample_with_cache(&prompt_ids, use_cache) {
                     Ok(t) => t,
                     Err(e) => {
                         if !stream_mode {
@@ -298,7 +331,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let dec_s = t_dec.elapsed().as_secs_f64();
                 let decode_toks = gids.len().saturating_sub(1);
                 let tps = if dec_s > 0.0 && decode_toks > 0 { (decode_toks as f64) / dec_s } else { 0.0 };
-                (gids, pf_ms, tps, 0.0)
+                (gids, pf_ms, hit_toks, tps, 0.0)
             };
             let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
             drop(eng);
@@ -310,7 +343,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 *state.last_spec_accepted.lock().expect("acc lock") = mean_spec_acc;
             }
             eprintln!(
-                "[onix-noble-qwen3-serve] prompt={prompt_len}t ({prefill_ms:.1}ms) gen={}t ({dec_tps:.2} tok/s, spec_acc={mean_spec_acc:.2}) noble_dispatches={disp_used}",
+                "[onix-noble-qwen3-serve] prompt={prompt_len}t (hit={prefix_hit_toks}t, {prefill_ms:.1}ms) gen={}t ({dec_tps:.2} tok/s, spec_acc={mean_spec_acc:.2}) noble_dispatches={disp_used}",
                 gen_ids.len()
             );
 
@@ -345,8 +378,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "npkg_v3_blake3": state.attestation.npkg_v3_blake3,
                         "nfat_v3_blake3": state.attestation.nfat_v3_blake3,
                         "noble_shader_dispatches": disp_used,
+                        "prefill_ms": (prefill_ms * 10.0).round() / 10.0,
+                        "prefix_cache_hit_tokens": prefix_hit_toks,
                         "decode_tok_s": (dec_tps * 100.0).round() / 100.0,
                         "kv_quant": if state.model_config.kv_quant_q4 { "q4" } else { "fp32" },
+                        "moe_expert_bits": state.model_config.moe_expert_bits,
                         "spec_mean_accepted": mean_spec_acc
                     }
                 });
@@ -366,11 +402,16 @@ fn main() -> Result<(), String> {
     let mut model_id = "noble/qwen3-4b-4bit".to_string();
     let mut max_seq = 1024usize;
     let mut kv_quant_q4 = false;
+    let mut moe_expert_quant_q2 = false;
+    let mut kv_cache_dir: Option<PathBuf> = None;
+    let mut suffix_spec_enabled = true;
     let mut prompt_once: Option<String> = None;
     let mut max_gen_once = 96usize;
     let mut profile_mode = std::env::var("NOBLE_PROFILE").is_ok();
     let mut verify_spec_parity = false;
+    let mut verify_suffix_spec_parity = false;
     let mut bench_sub4bit = false;
+    let mut bench_batch = false;
     let mut autotune_mode = false;
 
     let args: Vec<String> = std::env::args().collect();
@@ -381,6 +422,7 @@ fn main() -> Result<(), String> {
             "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
             "--draft-model-dir" => { i += 1; draft_model_dir = Some(PathBuf::from(&args[i])); }
             "--tokenizer-path" => { i += 1; tokenizer_path = Some(PathBuf::from(&args[i])); }
+            "--kv-cache-dir" => { i += 1; kv_cache_dir = Some(PathBuf::from(&args[i])); }
             "--bind" => { i += 1; bind = args[i].clone(); }
             "--model-id" => { i += 1; model_id = args[i].clone(); }
             "--max-seq" => { i += 1; max_seq = args[i].parse().map_err(|e| format!("max-seq: {e}"))?; }
@@ -392,18 +434,30 @@ fn main() -> Result<(), String> {
                     other => return Err(format!("unknown --kv-quant {other} (expected fp32 or q4)")),
                 };
             }
+            "--moe-expert-quant" => {
+                i += 1;
+                moe_expert_quant_q2 = match args[i].as_str() {
+                    "q2" => true,
+                    "q4" => false,
+                    other => return Err(format!("unknown --moe-expert-quant {other} (expected q4 or q2)")),
+                };
+            }
+            "--suffix-spec" => { suffix_spec_enabled = true; }
+            "--no-suffix-spec" => { suffix_spec_enabled = false; }
             "--prompt" => { i += 1; prompt_once = Some(args[i].clone()); }
             "--max-tokens" => { i += 1; max_gen_once = args[i].parse().map_err(|e| format!("max-tokens: {e}"))?; }
             "--profile" => { profile_mode = true; }
             "--verify-spec-parity" => { verify_spec_parity = true; }
+            "--verify-suffix-spec-parity" => { verify_suffix_spec_parity = true; }
             "--bench-sub4bit" => { bench_sub4bit = true; }
+            "--bench-batch" => { bench_batch = true; }
             "--autotune" => { autotune_mode = true; }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
     }
 
-    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 35-shader NFAT v3 admission...");
+    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 43-shader NFAT v3 admission...");
     let admitted = admit_noble_bundle(&bundle_dir)?;
     eprintln!(
         "[onix-noble-qwen3-serve] ADMITTED: npkg={}B (b3={}) nfat3={}B (b3={}) shaders={} lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
@@ -427,24 +481,42 @@ fn main() -> Result<(), String> {
         model_dir.display()
     );
     let tokenizer = BpeTokenizer::from_file(&tok_file)?;
-    let mut engine = NobleQwen3Engine::load(&model_dir, &admitted, max_seq, kv_quant_q4)?;
+    let mut engine = NobleQwen3Engine::load(
+        &model_dir,
+        &admitted,
+        max_seq,
+        kv_quant_q4,
+        moe_expert_quant_q2,
+        kv_cache_dir.clone(),
+    )?;
     let device_name = engine.vk.device_name.clone();
     let model_config = engine.config.clone();
     let stop_token_ids = tokenizer.stop_token_ids(&model_config.eos_token_ids);
 
     let (draft_engine_opt, draft_config) = if let Some(ref ddir) = draft_model_dir {
         eprintln!("[onix-noble-qwen3-serve] Loading speculative draft model ({})...", ddir.display());
-        let d_eng = NobleQwen3Engine::load(ddir, &admitted, max_seq, kv_quant_q4)?;
+        let d_eng = NobleQwen3Engine::load(ddir, &admitted, max_seq, kv_quant_q4, false, None)?;
         let d_cfg = d_eng.config.clone();
         (Some(d_eng), Some(d_cfg))
     } else {
         (None, None)
     };
-    eprintln!("[onix-noble-qwen3-serve] GPU READY: device=\"{device_name}\" max_seq={max_seq} kv_q4={kv_quant_q4} spec_draft={}", draft_config.is_some());
+    eprintln!(
+        "[onix-noble-qwen3-serve] GPU READY: device=\"{device_name}\" max_seq={max_seq} kv_q4={kv_quant_q4} moe_q2={moe_expert_quant_q2} suffix_spec={suffix_spec_enabled} spec_draft={}",
+        draft_config.is_some()
+    );
 
     if bench_sub4bit {
         let res = engine.bench_sub4bit_silicon()?;
         println!("NOBLE_SUB4BIT_BENCH: {res}");
+        return Ok(());
+    }
+    if bench_batch {
+        let p = prompt_once.as_deref().unwrap_or("Write a concise Rust fn fib(n: u32) -> u64.");
+        let formatted = tokenizer.format_chat(&[("user".to_string(), p.to_string())], true);
+        let ids = tokenizer.encode(&formatted);
+        let res = engine.bench_continuous_batch(&ids, 24)?;
+        println!("NOBLE_BATCH_BENCH: {res}");
         return Ok(());
     }
     if profile_mode {
@@ -463,6 +535,66 @@ fn main() -> Result<(), String> {
     if let Some(user_prompt) = prompt_once {
         let formatted = tokenizer.format_chat(&[("user".to_string(), user_prompt)], true);
         let ids = tokenizer.encode(&formatted);
+        if verify_suffix_spec_parity {
+            // 1. Measure our fastest single-token decode (GemvMode::Auto) for honest speedup comparison
+            let mut vanilla_ids = Vec::new();
+            let t_v0 = Instant::now();
+            let mut t = engine.prefill_and_sample(&ids)?;
+            let v_pf_ms = t_v0.elapsed().as_secs_f64() * 1000.0;
+            let t_vd = Instant::now();
+            for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
+                if stop_token_ids.contains(&t) { break; }
+                vanilla_ids.push(t);
+                if step + 1 >= max_gen_once || pos >= max_seq { break; }
+                t = engine.decode_step(t, pos)?;
+            }
+            let v_tps = if vanilla_ids.len() > 1 { ((vanilla_ids.len() - 1) as f64) / t_vd.elapsed().as_secs_f64() } else { 0.0 };
+
+            // 2. Measure exact B=1 batch_decode_step reference (same arch_id=43+44+45 FP32 reduction order)
+            let mut b1_ids = Vec::new();
+            let mut bt = engine.prefill_and_sample(&ids)?;
+            let t_b1d = Instant::now();
+            for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
+                if stop_token_ids.contains(&bt) { break; }
+                b1_ids.push(bt);
+                if step + 1 >= max_gen_once || pos >= max_seq { break; }
+                bt = engine.batch_decode_step(&[bt], &[pos as u32], &[0], true)?[0];
+            }
+            let b1_tps = if b1_ids.len() > 1 { ((b1_ids.len() - 1) as f64) / t_b1d.elapsed().as_secs_f64() } else { 0.0 };
+
+            // 3. Measure cold (miss + insert) AND warm (Radix Q4-KV prefix cache hit!) suffix-speculative runs
+            let (spec_ids, stats_cold) = engine.suffix_speculative_generate(&ids, max_gen_once, &stop_token_ids, true)?;
+            let (spec_ids_warm, stats_warm) = engine.suffix_speculative_generate(&ids, max_gen_once, &stop_token_ids, true)?;
+            let parity_b1 = b1_ids == spec_ids;
+            let parity_radix = spec_ids == spec_ids_warm;
+            if !parity_b1 || !parity_radix {
+                return Err(format!(
+                    "FAIL-CLOSED SUFFIX SPEC PARITY MISMATCH: b1_parity={parity_b1} radix_parity={parity_radix} b1_len={} cold_len={} warm_len={}",
+                    b1_ids.len(),
+                    spec_ids.len(),
+                    spec_ids_warm.len(),
+                ));
+            }
+            println!(
+                "NOBLE_SUFFIX_SPEC_PARITY: model={} vanilla_auto={:.2} tok/s (pf={:.1}ms) b1_ref={:.2} tok/s suffix_spec_cold={:.2} tok/s (pf={:.1}ms hit={}t) suffix_spec_warm={:.2} tok/s (pf={:.1}ms hit={}t) verify_steps={} mean_acc={:.2} parity_b1=true parity_radix=true speedup_vs_auto={:.2}x speedup_vs_b1={:.2}x\nREPLY: {}",
+                model_id,
+                v_tps,
+                v_pf_ms,
+                b1_tps,
+                stats_cold.decode_tok_s,
+                stats_cold.prefill_ms,
+                stats_cold.prefix_cache_hit_tokens,
+                stats_warm.decode_tok_s,
+                stats_warm.prefill_ms,
+                stats_warm.prefix_cache_hit_tokens,
+                stats_warm.target_verify_steps,
+                stats_warm.mean_accepted_per_step,
+                if v_tps > 0.0 { stats_warm.decode_tok_s / v_tps } else { 1.0 },
+                if b1_tps > 0.0 { stats_warm.decode_tok_s / b1_tps } else { 1.0 },
+                tokenizer.decode(&spec_ids_warm),
+            );
+            return Ok(());
+        }
         if let Some(ref draft) = draft_engine_opt {
             // Optional shift-left greedy parity check against vanilla sequential decode
             let vanilla_ids = if verify_spec_parity {
@@ -544,6 +676,7 @@ fn main() -> Result<(), String> {
         tokenizer,
         engine: Mutex::new(engine),
         draft_engine: draft_engine_opt.map(Mutex::new),
+        suffix_spec_enabled,
         last_decode_tok_s: Mutex::new(0.0),
         last_spec_accepted: Mutex::new(0.0),
     });
