@@ -1,0 +1,16 @@
+[package]
+name = "onix-noble-qwen3-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+libc.workspace = true
+noble-verify-core = { git = "ssh://git@github.com/OnixResearch/noble-lang.git", rev = "6e3a1a890e056ccb66acfe8bc61b22b018019732" }
+onix-darwin-core = { path = "../onix-darwin-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

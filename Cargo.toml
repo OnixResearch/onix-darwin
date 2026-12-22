@@ -18,6 +18,7 @@ members = [
     "crates/onix-ios-launch",
     "crates/onix-ios",
     "crates/onix-ios-window",
+    "crates/onix-noble-qwen3-serve",
 ]
 
 [workspace.package]

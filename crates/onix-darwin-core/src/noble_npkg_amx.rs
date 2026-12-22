@@ -29,7 +29,7 @@ pub const NPKG_V3_HEADER_BYTES: usize = 576;
 /// Byte size of one flat `.npkg` symtab record.
 pub const NPKG_SYMTAB_ENTRY_BYTES: usize = 128;
 /// Mandatory `verification_depth` wire value for `.npkg` v3 (`SPEC_VERIFIED`).
-pub const NPKG_V3_DEPTH_SPEC_VERIFIED: u32 = 2;
+pub const NPKG_V3_DEPTH_SPEC_VERIFIED: u32 = 3;
 /// Header flag requiring an embedded `exec_text` RX section.
 pub const NPKG_FLAG_HAS_EXEC_TEXT: u32 = 1 << 0;
 /// Header flag requiring an embedded `NPTB` proof table.
@@ -41,10 +41,17 @@ pub const ELF_ET_DYN: u16 = 3;
 /// SPIR-V magic word (`0x07230203`).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 
-/// Borealis `SPV_KHR_cooperative_matrix` `NFAT` v3 slice architecture IDs.
+/// Borealis `SPV_KHR_cooperative_matrix` & Qwen3-4B-4bit `NFAT` v3 slice architecture IDs.
 pub const NFAT_ARCH_BOREALIS_COOPMAT_8X8: u32 = 6;
 pub const NFAT_ARCH_BOREALIS_COOPMAT_32X32: u32 = 7;
 pub const NFAT_ARCH_BOREALIS_COOPMAT_Q4: u32 = 8;
+pub const NFAT_ARCH_BOREALIS_Q4_GEMV_BF16: u32 = 9;
+pub const NFAT_ARCH_BOREALIS_RMSNORM_BF16: u32 = 10;
+pub const NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV: u32 = 11;
+pub const NFAT_ARCH_BOREALIS_GQA_ATTN_DECODE: u32 = 12;
+pub const NFAT_ARCH_BOREALIS_SWIGLU: u32 = 13;
+pub const NFAT_ARCH_BOREALIS_EMBED_Q4: u32 = 14;
+pub const NFAT_ARCH_BOREALIS_ARGMAX_F32: u32 = 15;
 
 /// Symbol name of the Noble AMX v2 `INT8 x INT4-LUT -> INT32` (`16x64`) microkernel.
 pub const SYM_AMX_V2_INT4_LUT: &str = "amx_v2_int4_lut_i32_tile";
@@ -317,74 +324,87 @@ pub fn parse_npkg_v3_structure(npkg_bytes: &[u8]) -> Result<ParsedNpkgV3View<'_>
     })
 }
 
-/// Pure-core fail-closed parser & SPIR-V magic check for a Noble `NFAT` v3 Borealis CoopMat slice
-/// (`arch_id` in `{6, 7, 8}`).
+/// Pure-core fail-closed parser & SPIR-V magic check for any single- or multi-slice Noble `NFAT` v3
+/// Borealis SPIR-V 1.5 accelerator container (`arch_id` in `{6..=15}`).
 pub fn parse_nfat_v3_spirv_slice(
     nfat_bytes: &[u8],
     expected_arch_id: u32,
 ) -> Result<ParsedNfatV3SpirvSlice<'_>, NobleNpkgAmxError> {
-    const DIR_END: usize = 16 + 64;
-    if nfat_bytes.len() < DIR_END {
-        return Err(NobleNpkgAmxError::Truncated("NFAT v3 header/directory"));
+    if nfat_bytes.len() < 16 {
+        return Err(NobleNpkgAmxError::Truncated("NFAT v3 header"));
     }
     if nfat_bytes[0..8] != NFAT_V3_MAGIC {
         return Err(NobleNpkgAmxError::BadMagic("NFAT v3"));
     }
-    let slice_count = read_u32_le(nfat_bytes, 8)?;
-    if slice_count != 1 || nfat_bytes[12..16] != [0, 0, 0, 0] {
+    let slice_count = read_u32_le(nfat_bytes, 8)? as usize;
+    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
         return Err(NobleNpkgAmxError::InvalidNfat(
-            "expected slice_count=1 and zero reserved header bytes".into(),
+            "expected slice_count >= 1 and zero reserved header bytes".into(),
         ));
     }
-    let arch_id = read_u32_le(nfat_bytes, 16)?;
-    if arch_id != expected_arch_id {
-        return Err(NobleNpkgAmxError::InvalidNfat(format!(
-            "unexpected arch_id={arch_id} (expected {expected_arch_id})"
-        )));
+    let dir_end = 16usize
+        .checked_add(slice_count.checked_mul(64).ok_or_else(|| {
+            NobleNpkgAmxError::InvalidNfat("NFAT v3 directory size overflow".into())
+        })?)
+        .ok_or_else(|| NobleNpkgAmxError::InvalidNfat("NFAT v3 directory offset overflow".into()))?;
+    if nfat_bytes.len() < dir_end {
+        return Err(NobleNpkgAmxError::Truncated("NFAT v3 directory"));
     }
-    if nfat_bytes[20..24] != [0, 0, 0, 0] || nfat_bytes[40..48] != [0u8; 8] {
-        return Err(NobleNpkgAmxError::InvalidNfat(
-            "non-zero reserved record bytes".into(),
-        ));
+    for i in 0..slice_count {
+        let rec = 16 + i * 64;
+        let arch_id = read_u32_le(nfat_bytes, rec)?;
+        if arch_id != expected_arch_id {
+            continue;
+        }
+        if nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0]
+            || nfat_bytes[rec + 24..rec + 32] != [0u8; 8]
+        {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "non-zero reserved record bytes".into(),
+            ));
+        }
+        let slice_off = usize::try_from(read_u64_le(nfat_bytes, rec + 8)?)
+            .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_off overflow".into()))?;
+        let slice_len = usize::try_from(read_u64_le(nfat_bytes, rec + 16)?)
+            .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_len overflow".into()))?;
+        if slice_off < dir_end || !slice_off.is_multiple_of(16) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "slice_off unaligned or overlaps directory".into(),
+            ));
+        }
+        let slice_end = slice_off
+            .checked_add(slice_len)
+            .ok_or_else(|| NobleNpkgAmxError::InvalidNfat("slice extent overflow".into()))?;
+        if slice_end > nfat_bytes.len() || (slice_count == 1 && slice_end != nfat_bytes.len()) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "trailing bytes or truncated slice".into(),
+            ));
+        }
+        if slice_count == 1 && nfat_bytes[dir_end..slice_off].iter().any(|&b| b != 0) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "non-zero padding gap before slice".into(),
+            ));
+        }
+        let spirv_bytes = &nfat_bytes[slice_off..slice_end];
+        if spirv_bytes.len() < 20
+            || !spirv_bytes.len().is_multiple_of(4)
+            || read_u32_le(spirv_bytes, 0)? != SPIRV_MAGIC
+        {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "slice payload is not a valid SPIR-V binary".into(),
+            ));
+        }
+        let mut claimed_blake3 = [0u8; 32];
+        claimed_blake3.copy_from_slice(&nfat_bytes[rec + 32..rec + 64]);
+        return Ok(ParsedNfatV3SpirvSlice {
+            arch_id,
+            claimed_blake3,
+            spirv_bytes,
+        });
     }
-    let slice_off = usize::try_from(read_u64_le(nfat_bytes, 24)?)
-        .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_off overflow".into()))?;
-    let slice_len = usize::try_from(read_u64_le(nfat_bytes, 32)?)
-        .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_len overflow".into()))?;
-    if slice_off < DIR_END || !slice_off.is_multiple_of(16) {
-        return Err(NobleNpkgAmxError::InvalidNfat(
-            "slice_off unaligned or overlaps directory".into(),
-        ));
-    }
-    let slice_end = slice_off
-        .checked_add(slice_len)
-        .ok_or_else(|| NobleNpkgAmxError::InvalidNfat("slice extent overflow".into()))?;
-    if slice_end != nfat_bytes.len() {
-        return Err(NobleNpkgAmxError::InvalidNfat(
-            "trailing bytes or truncated slice".into(),
-        ));
-    }
-    if nfat_bytes[DIR_END..slice_off].iter().any(|&b| b != 0) {
-        return Err(NobleNpkgAmxError::InvalidNfat(
-            "non-zero padding gap before slice".into(),
-        ));
-    }
-    let spirv_bytes = &nfat_bytes[slice_off..slice_end];
-    if spirv_bytes.len() < 20
-        || !spirv_bytes.len().is_multiple_of(4)
-        || read_u32_le(spirv_bytes, 0)? != SPIRV_MAGIC
-    {
-        return Err(NobleNpkgAmxError::InvalidNfat(
-            "slice payload is not a valid SPIR-V binary".into(),
-        ));
-    }
-    let mut claimed_blake3 = [0u8; 32];
-    claimed_blake3.copy_from_slice(&nfat_bytes[48..80]);
-    Ok(ParsedNfatV3SpirvSlice {
-        arch_id,
-        claimed_blake3,
-        spirv_bytes,
-    })
+    Err(NobleNpkgAmxError::InvalidNfat(format!(
+        "arch_id={expected_arch_id} not found in {slice_count}-slice NFAT v3"
+    )))
 }
 
 /// W^X RX-sealed Apple M2 Ultra AMX v2 microkernel loader bound to an admitted Noble `.npkg` v3.
