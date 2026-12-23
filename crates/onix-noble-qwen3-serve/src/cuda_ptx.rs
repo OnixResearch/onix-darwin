@@ -442,12 +442,12 @@ pub mod linux_cuda {
                 [n as u32, k as u32, (batch as u32) << 1, 0],
             )?;
             download(d_yb, bytemuck_slice_mut(&mut yb))?;
-            // Test 4: Blackwell Tensor-Core Q4->BF16 Batch16 GEMM (arch 2053, mma.sync.aligned.m16n8k16)
+            // Test 4: Wave 14 Blackwell 4-warp 64x64 Tensor-Core Q4->BF16 GEMM (arch 2053, mma.sync.aligned.m16n8k16)
             let mut yc = vec![0.0_f32; batch * n];
             let d_yc = alloc_upload(bytemuck_slice(&yc))?;
             launch(
                 2053,
-                [1, (n as u32).div_ceil(16), (batch as u32).div_ceil(16)],
+                [1, (n as u32).div_ceil(64), (batch as u32).div_ceil(64)],
                 vec![d_xb, d_wq4, d_s, d_b, d_yc],
                 [n as u32, k as u32, (batch as u32) << 1, 0],
             )?;
@@ -482,6 +482,68 @@ pub mod linux_cuda {
                     }
                     b16_err = b16_err.max((yb[t * n + r] - exp).abs());
                     tc_err = tc_err.max((yc[t * n + r] - exp_bf16).abs());
+                }
+            }
+            // Test 4b: Full 64x64 multi-warp tile verification (N=64, B=64, K=128) on physical GB10!
+            {
+                let (n64, b64, k64) = (64usize, 64usize, 128usize);
+                let kw64 = k64 / 8;
+                let kg64 = k64 / 64;
+                let mut w64 = vec![0u32; n64 * kw64];
+                let mut s64_f = vec![0.0_f32; n64 * kg64];
+                let mut b64_f = vec![0.0_f32; n64 * kg64];
+                for r in 0..n64 {
+                    for g in 0..kg64 {
+                        s64_f[r * kg64 + g] = 0.0625 + ((r + g * 3) % 5) as f32 * 0.03125;
+                        b64_f[r * kg64 + g] = -0.25 + ((r * 3 + g) % 4) as f32 * 0.125;
+                    }
+                    for wi in 0..kw64 {
+                        let mut word = 0u32;
+                        for j in 0..8 {
+                            word |= (((r * 5 + wi * 7 + j * 3) & 15) as u32) << (j * 4);
+                        }
+                        w64[r * kw64 + wi] = word;
+                    }
+                }
+                let mut s64_p = vec![0u32; (n64 * kg64) / 2];
+                let mut b64_p = vec![0u32; (n64 * kg64) / 2];
+                for i in 0..s64_p.len() {
+                    s64_p[i] = pack_bf16_pair(s64_f[2 * i], s64_f[2 * i + 1]);
+                    b64_p[i] = pack_bf16_pair(b64_f[2 * i], b64_f[2 * i + 1]);
+                }
+                let x64: Vec<f32> = (0..b64 * k64).map(|i| ((i as f32) * 0.037).sin()).collect();
+                let mut y64 = vec![0.0_f32; b64 * n64];
+                let d_x64 = alloc_upload(bytemuck_slice(&x64))?;
+                let d_w64 = alloc_upload(bytemuck_u32(&w64))?;
+                let d_s64 = alloc_upload(bytemuck_u32(&s64_p))?;
+                let d_b64 = alloc_upload(bytemuck_u32(&b64_p))?;
+                let d_y64 = alloc_upload(bytemuck_slice(&y64))?;
+                launch(
+                    2053,
+                    [1, 1, 1],
+                    vec![d_x64, d_w64, d_s64, d_b64, d_y64],
+                    [n64 as u32, k64 as u32, (b64 as u32) << 1, 0],
+                )?;
+                download(d_y64, bytemuck_slice_mut(&mut y64))?;
+                unsafe {
+                    let _ = (api.cuMemFree_v2)(d_x64);
+                    let _ = (api.cuMemFree_v2)(d_w64);
+                    let _ = (api.cuMemFree_v2)(d_s64);
+                    let _ = (api.cuMemFree_v2)(d_b64);
+                    let _ = (api.cuMemFree_v2)(d_y64);
+                }
+                for t in 0..b64 {
+                    for r in 0..n64 {
+                        let mut exp_bf16 = 0.0_f32;
+                        for c in 0..k64 {
+                            let nib = (w64[r * kw64 + c / 8] >> ((c % 8) * 4)) & 15;
+                            let sc = bf16_trunc(s64_f[r * kg64 + c / 64]);
+                            let bi = bf16_trunc(b64_f[r * kg64 + c / 64]);
+                            let wv = (nib as f32) * sc + bi;
+                            exp_bf16 += bf16_rn(x64[t * k64 + c]) * bf16_rn(wv);
+                        }
+                        tc_err = tc_err.max((y64[t * n64 + r] - exp_bf16).abs());
+                    }
                 }
             }
             if b16_err > 1e-4 {

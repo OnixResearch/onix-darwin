@@ -13,6 +13,7 @@ mod tokenizer;
 mod vulkan;
 mod wave100x;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -26,7 +27,10 @@ use crate::admit::{
     admit_noble_bundle, admit_noble_metal_bundle, admit_noble_ptx_bundle, verify_and_exec_npkg_v3,
     NobleAdmissionAttestation,
 };
-use crate::noble_store::{load_noble_artifacts, NobleArtifactSource};
+use crate::noble_store::{
+    compose_custom_fn_chain, load_noble_artifacts, ComposedFnChainSpec, NobleArtifactSource,
+    NobleStoreFnNode,
+};
 use crate::qwen3::{ModelConfig, NobleQwen3Engine};
 use crate::tokenizer::BpeTokenizer;
 use crate::vulkan::GpuBackendKind;
@@ -39,6 +43,8 @@ struct AppState {
     draft_config: Option<ModelConfig>,
     stop_token_ids: Vec<u32>,
     attestation: NobleAdmissionAttestation,
+    fn_catalog: BTreeMap<String, NobleStoreFnNode>,
+    composed_chains: BTreeMap<String, ComposedFnChainSpec>,
     tokenizer: BpeTokenizer,
     engine: Mutex<NobleQwen3Engine>,
     draft_engine: Option<Mutex<NobleQwen3Engine>>,
@@ -167,16 +173,102 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
         }
         ("GET", "/v1/noble/store/status") => {
+            let active_tips = {
+                let eng = state.engine.lock().expect("engine lock");
+                eng.composed_chain_tips.clone()
+            };
             let payload = json!({
                 "status": "ok",
                 "noble_store": state.attestation.noble_store,
                 "spirv_shaders_admitted": state.attestation.shaders.len(),
                 "metal_shaders_admitted": state.attestation.metal_shaders_admitted,
                 "ptx_shaders_admitted": state.attestation.ptx_shaders_admitted,
+                "fn_nodes_bound_to_nfat": state.attestation.fn_nodes_bound_to_nfat,
+                "composed_fn_chains_admitted": state.attestation.composed_fn_chains_admitted,
+                "fn_chain_tamper_self_test_rejected": state.attestation.fn_chain_tamper_self_test_rejected,
+                "active_engine_fn_chain_tips": active_tips,
                 "lms_pinned_gpu_vc_cert_match": state.attestation.lms_pinned_gpu_vc_cert_match,
                 "gpu_vcgen_lean_cert_blake3": state.attestation.gpu_vcgen_lean_cert_blake3,
             });
             write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
+        }
+        ("GET", "/v1/noble/fn-chains") => {
+            let active_tips = {
+                let eng = state.engine.lock().expect("engine lock");
+                eng.composed_chain_tips.clone()
+            };
+            let payload = json!({
+                "status": "ok",
+                "npkg_v3_blake3": state.attestation.npkg_v3_blake3,
+                "manifest_blake3": state.attestation.noble_store.manifest_blake3,
+                "fn_nodes_count": state.fn_catalog.len(),
+                "composed_chains_count": state.composed_chains.len(),
+                "fn_chain_tamper_self_test_rejected": state.attestation.fn_chain_tamper_self_test_rejected,
+                "active_engine_fn_chain_tips": active_tips,
+                "composed_chains": state.composed_chains,
+                "fn_catalog": state.fn_catalog,
+            });
+            write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
+        }
+        ("POST", "/v1/noble/fn-chains/compose") => {
+            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let pipeline_name = req_json["pipeline_name"]
+                .as_str()
+                .unwrap_or("custom_composed_chain");
+            let target = req_json["target"].as_str().unwrap_or("spirv");
+            let Some(stages_arr) = req_json["stages"].as_array() else {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing stages array (expected [{stage_name, fn_ref, fn_blake3?}])"}"#,
+                );
+                return;
+            };
+            let mut req_stages: Vec<(String, String, Option<String>)> =
+                Vec::with_capacity(stages_arr.len());
+            for (idx, item) in stages_arr.iter().enumerate() {
+                let sname = item["stage_name"]
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("stage_{idx}"));
+                let Some(fn_ref) = item["fn_ref"]
+                    .as_str()
+                    .or_else(|| item["fn_id"].as_str())
+                    .or_else(|| item["castore_root"].as_str())
+                else {
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"stage missing fn_ref / fn_id / castore_root"}"#,
+                    );
+                    return;
+                };
+                let pin = item["fn_blake3"].as_str().map(ToString::to_string);
+                req_stages.push((sname, fn_ref.to_string(), pin));
+            }
+            match compose_custom_fn_chain(
+                pipeline_name,
+                target,
+                &state.attestation.npkg_v3_blake3,
+                &state.fn_catalog,
+                &req_stages,
+            ) {
+                Ok(spec) => {
+                    let resp = json!({
+                        "verified": true,
+                        "composed_chain": spec,
+                    });
+                    write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+                }
+                Err(reason) => write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    &json!({"verified": false, "fail_closed": true, "error": reason}).to_string(),
+                ),
+            }
         }
         ("POST", "/v1/noble/store/verify") => {
             match load_noble_artifacts(&state.artifact_source) {
@@ -745,6 +837,7 @@ fn main() -> Result<(), String> {
     let mut verify_suffix_spec_parity = false;
     let mut bench_sub4bit = false;
     let mut bench_batch = false;
+    let mut bench_stream_endurance: Option<usize> = None;
     let mut autotune_mode = false;
     let mut verify_metal_bundle = false;
     let mut verify_ptx_bundle = false;
@@ -789,6 +882,14 @@ fn main() -> Result<(), String> {
             "--verify-suffix-spec-parity" => { verify_suffix_spec_parity = true; }
             "--bench-sub4bit" => { bench_sub4bit = true; }
             "--bench-batch" => { bench_batch = true; }
+            "--bench-stream-endurance" => {
+                i += 1;
+                bench_stream_endurance = Some(
+                    args[i]
+                        .parse()
+                        .map_err(|e| format!("bench-stream-endurance: {e}"))?,
+                );
+            }
             "--autotune" => { autotune_mode = true; }
             "--verify-metal-bundle" => { verify_metal_bundle = true; }
             "--verify-ptx-bundle" => { verify_ptx_bundle = true; }
@@ -891,6 +992,11 @@ fn main() -> Result<(), String> {
     if bench_sub4bit {
         let res = engine.bench_sub4bit_silicon()?;
         println!("NOBLE_SUB4BIT_BENCH: {res}");
+        return Ok(());
+    }
+    if let Some(target_tokens) = bench_stream_endurance {
+        let res = engine.bench_stream_endurance(&tokenizer, &stop_token_ids, target_tokens)?;
+        println!("NOBLE_STREAM_ENDURANCE: {res}");
         return Ok(());
     }
     if bench_batch {
@@ -1144,6 +1250,8 @@ fn main() -> Result<(), String> {
         draft_config,
         stop_token_ids,
         attestation: admitted.attestation,
+        fn_catalog: admitted.fn_catalog,
+        composed_chains: admitted.composed_chains,
         tokenizer,
         engine: Mutex::new(engine),
         draft_engine: draft_engine_opt.map(Mutex::new),
