@@ -18,7 +18,8 @@ use noble_verify_core::npkg_v3_core::{
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature};
 use onix_darwin_core::noble_npkg_amx::{
-    parse_nfat_v3_spirv_slice, parse_npkg_v3_structure, NFAT_ARCH_BOREALIS_ARGMAX_F32,
+    parse_nfat_v3_metal_slice, parse_nfat_v3_spirv_slice, parse_npkg_v3_structure,
+    NFAT_ARCH_BOREALIS_ARGMAX_F32,
     NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4,
     NFAT_ARCH_BOREALIS_COOPMAT_32X32, NFAT_ARCH_BOREALIS_COOPMAT_8X8,
     NFAT_ARCH_BOREALIS_COOPMAT_Q4, NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32,
@@ -51,6 +52,8 @@ use onix_darwin_core::noble_npkg_amx::{
 };
 use serde::Serialize;
 
+use crate::metal::METAL_UNIVERSAL_SLICE_CONTRACTS;
+
 const AMX_V2_KERNEL_VALID_PRED: &str = "NobleAmxV2.amxKernelWordsValid";
 const AMX_V2_LUT_CODE_DEF: &str = "NobleAmxV2.amxInt4LutCode";
 const AMX_V2_XNOR_CODE_DEF: &str = "NobleAmxV2.amxXnor1BitCode";
@@ -63,6 +66,16 @@ pub(crate) struct ShaderSliceAttestation {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct MetalSliceAttestation {
+    pub(crate) metal_arch_id: u32,
+    pub(crate) spirv_arch_id: u32,
+    pub(crate) entry_name: String,
+    pub(crate) storage_buffers: usize,
+    pub(crate) bytes: usize,
+    pub(crate) sha_b3_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct NobleAdmissionAttestation {
     pub(crate) noble_admitted: bool,
     pub(crate) npkg_v3_bytes: usize,
@@ -70,6 +83,10 @@ pub(crate) struct NobleAdmissionAttestation {
     pub(crate) nfat_v3_bytes: usize,
     pub(crate) nfat_v3_blake3: String,
     pub(crate) lms_pinned_nfat_match: bool,
+    pub(crate) metal_nfat_v3_bytes: Option<usize>,
+    pub(crate) metal_nfat_v3_blake3: Option<String>,
+    pub(crate) lms_pinned_metal_nfat_match: bool,
+    pub(crate) metal_shaders_admitted: usize,
     pub(crate) lean4_replay_ms: f64,
     pub(crate) lean4_replayed_symbols: usize,
     pub(crate) lean4_axioms_standard_only: bool,
@@ -78,11 +95,43 @@ pub(crate) struct NobleAdmissionAttestation {
     pub(crate) amx_wx_int4_lut_max_abs_err: i64,
     pub(crate) amx_wx_xnor_1bit_max_abs_err: i64,
     pub(crate) shaders: Vec<ShaderSliceAttestation>,
+    pub(crate) metal_shaders: Vec<MetalSliceAttestation>,
 }
 
 pub(crate) struct AdmittedNobleBundle {
     pub(crate) attestation: NobleAdmissionAttestation,
     pub(crate) spirv_by_arch: BTreeMap<u32, Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct NobleMetalBundleAttestation {
+    pub(crate) noble_metal_admitted: bool,
+    pub(crate) npkg_v3_bytes: usize,
+    pub(crate) npkg_v3_blake3: String,
+    pub(crate) metal_nfat_v3_bytes: usize,
+    pub(crate) metal_nfat_v3_blake3: String,
+    pub(crate) lms_pinned_metal_nfat_match: bool,
+    pub(crate) metal_tamper_self_test_rejected: bool,
+    pub(crate) lean4_replay_ms: f64,
+    pub(crate) lean4_replayed_symbols: usize,
+    pub(crate) lean4_axioms_standard_only: bool,
+    pub(crate) npkg_tamper_self_test_rejected: bool,
+    pub(crate) amx_wx_rx_executed: bool,
+    pub(crate) amx_wx_int4_lut_max_abs_err: i64,
+    pub(crate) amx_wx_xnor_1bit_max_abs_err: i64,
+    pub(crate) metal_shaders: Vec<MetalSliceAttestation>,
+}
+
+pub(crate) struct AdmittedNobleMetalBundle {
+    pub(crate) attestation: NobleMetalBundleAttestation,
+    pub(crate) metal_msl_by_arch: BTreeMap<u32, String>,
+}
+
+struct VerifiedMetalNfatV3 {
+    bytes: usize,
+    blake3_hex: String,
+    slices: Vec<MetalSliceAttestation>,
+    msl_by_arch: BTreeMap<u32, String>,
 }
 
 fn mk_amx_valid_stmt(code_def: &str) -> OptionBNoStdExprAst {
@@ -299,10 +348,21 @@ pub fn admit_noble_bundle(bundle_dir: &Path) -> Result<AdmittedNobleBundle, Stri
         spirv_by_arch.insert(arch_id, slice.spirv_bytes.to_vec());
     }
 
+    // 4b. If the LMS-authenticated .npkg v3 pins an Apple Metal 3.1 MSL NFAT v3 container,
+    // verify its BLAKE3 pin, all 29 Metal 3.1 slices (arch_id 1011..=1058), and structural MSL!
+    let (metal_nfat_v3_bytes, metal_nfat_v3_blake3, lms_pinned_metal_nfat_match, metal_shaders) =
+        if let Some(pinned_metal_hex) = parsed_npkg.apple_metal_msl31_nfat_blake3.as_deref() {
+            let verified = verify_pinned_metal_nfat_v3(bundle_dir, pinned_metal_hex)?;
+            (Some(verified.bytes), Some(verified.blake3_hex), true, verified.slices)
+        } else {
+            (None, None, false, Vec::new())
+        };
+
     // 5. Live AArch64 W^X RX Apple AMX v2 execution self-test via onix-darwin-core
     let (amx_wx_rx_executed, lut_err, xnor_err) = run_aarch64_amx_wx_self_test(&npkg_bytes)?;
 
     let npkg_v3_blake3 = blake3::hash(&npkg_bytes).to_hex().to_string();
+    let metal_shaders_admitted = metal_shaders.len();
     Ok(AdmittedNobleBundle {
         attestation: NobleAdmissionAttestation {
             noble_admitted: true,
@@ -311,6 +371,10 @@ pub fn admit_noble_bundle(bundle_dir: &Path) -> Result<AdmittedNobleBundle, Stri
             nfat_v3_bytes: nfat_bytes.len(),
             nfat_v3_blake3: actual_nfat_hex,
             lms_pinned_nfat_match: true,
+            metal_nfat_v3_bytes,
+            metal_nfat_v3_blake3,
+            lms_pinned_metal_nfat_match,
+            metal_shaders_admitted,
             lean4_replay_ms,
             lean4_replayed_symbols: view.replayed_symbol_count(),
             lean4_axioms_standard_only: standard_only,
@@ -319,8 +383,214 @@ pub fn admit_noble_bundle(bundle_dir: &Path) -> Result<AdmittedNobleBundle, Stri
             amx_wx_int4_lut_max_abs_err: lut_err,
             amx_wx_xnor_1bit_max_abs_err: xnor_err,
             shaders,
+            metal_shaders,
         },
         spirv_by_arch,
+    })
+}
+
+fn verify_pinned_metal_nfat_v3(
+    bundle_dir: &Path,
+    pinned_metal_hex: &str,
+) -> Result<VerifiedMetalNfatV3, String> {
+    let metal_nfat_bytes = std::fs::read(bundle_dir.join("noble_apple_metal_msl31.nfat3"))
+        .map_err(|e| format!("FAIL-CLOSED: read noble_apple_metal_msl31.nfat3: {e}"))?;
+    let actual_metal_hex = blake3::hash(&metal_nfat_bytes).to_hex().to_string();
+    if actual_metal_hex != pinned_metal_hex {
+        return Err(format!(
+            "FAIL-CLOSED: Metal NFAT v3 BLAKE3 mismatch (actual={actual_metal_hex}, lms_pin={pinned_metal_hex})"
+        ));
+    }
+    let mut metal_msl_by_arch = BTreeMap::new();
+    let mut metal_shaders = Vec::with_capacity(METAL_UNIVERSAL_SLICE_CONTRACTS.len());
+    for contract in METAL_UNIVERSAL_SLICE_CONTRACTS {
+        let slice = parse_nfat_v3_metal_slice(
+            &metal_nfat_bytes,
+            contract.metal_arch_id,
+            contract.entry_name,
+            contract.storage_buffers,
+        )
+        .map_err(|e| {
+            format!(
+                "FAIL-CLOSED: Metal NFAT v3 slice arch_id={} (`{}`): {e}",
+                contract.metal_arch_id, contract.entry_name
+            )
+        })?;
+        let computed = *blake3::hash(slice.msl_source.as_bytes()).as_bytes();
+        if computed != slice.claimed_blake3 {
+            return Err(format!(
+                "FAIL-CLOSED: Metal NFAT v3 slice arch_id={} BLAKE3 mismatch",
+                contract.metal_arch_id
+            ));
+        }
+        metal_shaders.push(MetalSliceAttestation {
+            metal_arch_id: contract.metal_arch_id,
+            spirv_arch_id: contract.spirv_arch_id,
+            entry_name: contract.entry_name.to_string(),
+            storage_buffers: contract.storage_buffers,
+            bytes: slice.msl_source.len(),
+            sha_b3_hex: blake3::Hash::from_bytes(computed).to_hex().to_string(),
+        });
+        metal_msl_by_arch.insert(contract.metal_arch_id, slice.msl_source.to_string());
+    }
+    Ok(VerifiedMetalNfatV3 {
+        bytes: metal_nfat_bytes.len(),
+        blake3_hex: actual_metal_hex,
+        slices: metal_shaders,
+        msl_by_arch: metal_msl_by_arch,
+    })
+}
+
+/// Fail-closed standalone Apple Metal 3.1 `.npkg` v3 + 29-slice `NFAT` v3 admission
+/// (Lean 4.35 CIC replay + SP 800-208 LMS signature + 1-byte `.npkg` & Metal `NFAT` tamper
+/// self-tests + all 29 Metal 3.1 MSL slices + AArch64 W^X AMX v2 silicon self-test).
+pub fn admit_noble_metal_bundle(bundle_dir: &Path) -> Result<AdmittedNobleMetalBundle, String> {
+    let npkg_bytes = std::fs::read(bundle_dir.join("noble_qwen3_m2_ultra.npkg"))
+        .map_err(|e| format!("read .npkg v3: {e}"))?;
+    let base_ndjson = std::fs::read(bundle_dir.join("base_checkpoint.ndjson"))
+        .map_err(|e| format!("read base_checkpoint.ndjson: {e}"))?;
+    let pk_bytes = std::fs::read(bundle_dir.join("lms_pubkey.bin"))
+        .map_err(|e| format!("read lms_pubkey.bin: {e}"))?;
+    let sig_bytes = std::fs::read(bundle_dir.join("lms_sig.bin"))
+        .map_err(|e| format!("read lms_sig.bin: {e}"))?;
+    let lut_pin = read_32(&bundle_dir.join("lut_meaning_pin.bin"))?;
+    let xnor_pin = read_32(&bundle_dir.join("xnor_meaning_pin.bin"))?;
+
+    let limits = KernelCheckLimits {
+        max_steps: 40_000_000,
+        max_depth: 512,
+        max_expr_nodes: 2_000_000,
+        max_decls: 100_000,
+    };
+    let checkpoint = checkpoint_base_env(
+        &base_ndjson,
+        BaseCheckpointRoots::AllDeclsInDag,
+        64 * 1024 * 1024,
+        &limits,
+    )
+    .map_err(|e| format!("checkpoint Lean 4.35 base env: {e}"))?;
+    let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| format!("parse LMS pubkey: {e}"))?;
+    let sig = LmsSignature::from_bytes(&sig_bytes).map_err(|e| format!("parse LMS sig: {e}"))?;
+
+    let isa = NpkgCoreIsaProfile::Aarch64Neon.as_str().to_string();
+    let mut stmts = BTreeMap::new();
+    stmts.insert((isa.clone(), SYM_AMX_V2_INT4_LUT.to_string()), mk_amx_valid_stmt(AMX_V2_LUT_CODE_DEF));
+    stmts.insert((isa.clone(), SYM_AMX_V2_XNOR_1BIT.to_string()), mk_amx_valid_stmt(AMX_V2_XNOR_CODE_DEF));
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        (isa.clone(), SYM_AMX_V2_INT4_LUT.to_string()),
+        DeltaCodeBinding {
+            code_def: AMX_V2_LUT_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::ChunkedListU8,
+            meaning_closure_blake3: lut_pin,
+        },
+    );
+    bindings.insert(
+        (isa, SYM_AMX_V2_XNOR_1BIT.to_string()),
+        DeltaCodeBinding {
+            code_def: AMX_V2_XNOR_CODE_DEF.to_string(),
+            code_layout: ByteListLayout::ChunkedListU8,
+            meaning_closure_blake3: xnor_pin,
+        },
+    );
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits,
+    };
+    let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+        pubkey: &pk,
+        signature: &sig,
+        custody: ReleaseKeyCustodyProfile::ProductionRelease,
+    };
+
+    let t0 = Instant::now();
+    let admitted = verify_npkg_v3_and_admit(&npkg_bytes, &auth, &policy)
+        .map_err(|e| format!("FAIL-CLOSED: .npkg v3 admission rejected: {e}"))?;
+    let lean4_replay_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let view = admitted.view();
+    if !(view.admitted() && view.spec_verified() && view.code_bound() && view.authenticated()) {
+        return Err("FAIL-CLOSED: .npkg v3 view flags incomplete".into());
+    }
+    let mut standard_only = true;
+    for rec in view.replayed_symbols() {
+        let used = rec
+            .kernel_report()
+            .target_axioms_used()
+            .ok_or_else(|| "missing target axioms report".to_string())?;
+        for ax in used {
+            if !matches!(ax.as_str(), "propext" | "Classical.choice" | "Quot.sound") {
+                standard_only = false;
+            }
+        }
+    }
+    if !standard_only {
+        return Err("FAIL-CLOSED: non-standard Lean axiom detected".into());
+    }
+
+    // 1-byte tamper self-test on .npkg v3
+    let mut tampered = npkg_bytes.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    let npkg_tamper_rejected = verify_npkg_v3_and_admit(&tampered, &auth, &policy).is_err();
+    if !npkg_tamper_rejected {
+        return Err("FAIL-CLOSED: tamper self-test failed to reject mutated .npkg v3".into());
+    }
+
+    let parsed_npkg = parse_npkg_v3_structure(&npkg_bytes)
+        .map_err(|e| format!("onix-darwin-core parse_npkg_v3_structure: {e}"))?;
+    let pinned_metal_hex = parsed_npkg
+        .apple_metal_msl31_nfat_blake3
+        .as_deref()
+        .ok_or_else(|| "FAIL-CLOSED: .npkg v3 missing LMS-pinned apple_metal_msl31_nfat_blake3".to_string())?;
+    let verified_metal = verify_pinned_metal_nfat_v3(bundle_dir, pinned_metal_hex)?;
+    let metal_nfat_v3_bytes = verified_metal.bytes;
+    let metal_nfat_v3_blake3 = verified_metal.blake3_hex;
+    let metal_shaders = verified_metal.slices;
+    let metal_msl_by_arch = verified_metal.msl_by_arch;
+
+    // 1-byte tamper self-test on Metal NFAT v3 slice BLAKE3
+    let mut bad_metal = std::fs::read(bundle_dir.join("noble_apple_metal_msl31.nfat3"))
+        .map_err(|e| format!("read metal nfat for tamper test: {e}"))?;
+    let last_idx = bad_metal.len().saturating_sub(1);
+    bad_metal[last_idx] ^= 0x01;
+    let last_c = METAL_UNIVERSAL_SLICE_CONTRACTS[METAL_UNIVERSAL_SLICE_CONTRACTS.len() - 1];
+    let metal_tamper_rejected = match parse_nfat_v3_metal_slice(
+        &bad_metal,
+        last_c.metal_arch_id,
+        last_c.entry_name,
+        last_c.storage_buffers,
+    ) {
+        Err(_) => true,
+        Ok(s) => *blake3::hash(s.msl_source.as_bytes()).as_bytes() != s.claimed_blake3,
+    };
+    if !metal_tamper_rejected {
+        return Err("FAIL-CLOSED: Metal NFAT v3 tamper self-test failed".into());
+    }
+
+    let (amx_wx_rx_executed, lut_err, xnor_err) = run_aarch64_amx_wx_self_test(&npkg_bytes)?;
+    let npkg_v3_blake3 = blake3::hash(&npkg_bytes).to_hex().to_string();
+    Ok(AdmittedNobleMetalBundle {
+        attestation: NobleMetalBundleAttestation {
+            noble_metal_admitted: true,
+            npkg_v3_bytes: npkg_bytes.len(),
+            npkg_v3_blake3,
+            metal_nfat_v3_bytes,
+            metal_nfat_v3_blake3,
+            lms_pinned_metal_nfat_match: true,
+            metal_tamper_self_test_rejected: metal_tamper_rejected,
+            lean4_replay_ms,
+            lean4_replayed_symbols: view.replayed_symbol_count(),
+            lean4_axioms_standard_only: standard_only,
+            npkg_tamper_self_test_rejected: npkg_tamper_rejected,
+            amx_wx_rx_executed,
+            amx_wx_int4_lut_max_abs_err: lut_err,
+            amx_wx_xnor_1bit_max_abs_err: xnor_err,
+            metal_shaders,
+        },
+        metal_msl_by_arch,
     })
 }
 

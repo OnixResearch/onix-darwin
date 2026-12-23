@@ -96,6 +96,16 @@ pub const NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576: u32 = 56;
 pub const NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16: u32 = 57;
 pub const NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16: u32 = 58;
 
+/// Disjoint `NFAT` v3 architecture ID offset for native Apple Metal 3.1 MSL compute slices.
+/// Every Metal slice carries `arch_id = NFAT_ARCH_METAL_OFFSET + spirv_arch_id` (`1011..=1058`),
+/// strictly disjoint from the Vulkan SPIR-V 1.5 namespace (`6..=999`).
+pub const NFAT_ARCH_METAL_OFFSET: u32 = 1000;
+
+/// Map a canonical Borealis SPIR-V `arch_id` (`< 1000`) to its Apple Metal 3.1 `NFAT` v3 `arch_id`.
+pub const fn metal_arch_id(spirv_arch_id: u32) -> u32 {
+    NFAT_ARCH_METAL_OFFSET + spirv_arch_id
+}
+
 /// Symbol name of the Noble AMX v2 `INT8 x INT4-LUT -> INT32` (`16x64`) microkernel.
 pub const SYM_AMX_V2_INT4_LUT: &str = "amx_v2_int4_lut_i32_tile";
 /// Symbol name of the Noble AMX v2 `XNOR 1-bit -> INT32` (`32x32`) microkernel.
@@ -153,6 +163,7 @@ pub struct ParsedNpkgV3View<'a> {
     pub proof_table_bytes: &'a [u8],
     pub symbols: Vec<NpkgV3Symbol>,
     pub borealis_coopmat_spirv_blake3: Option<String>,
+    pub apple_metal_msl31_nfat_blake3: Option<String>,
 }
 
 /// Pure-core validated `NFAT` v3 Borealis `SPV_KHR_cooperative_matrix` SPIR-V 1.5 slice.
@@ -161,6 +172,14 @@ pub struct ParsedNfatV3SpirvSlice<'a> {
     pub arch_id: u32,
     pub claimed_blake3: [u8; 32],
     pub spirv_bytes: &'a [u8],
+}
+
+/// Pure-core validated `NFAT` v3 native Apple Metal 3.1 MSL compute shader slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedNfatV3MetalSlice<'a> {
+    pub arch_id: u32,
+    pub claimed_blake3: [u8; 32],
+    pub msl_source: &'a str,
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, NobleNpkgAmxError> {
@@ -345,14 +364,19 @@ pub fn parse_npkg_v3_structure(npkg_bytes: &[u8]) -> Result<ParsedNpkgV3View<'_>
         });
     }
 
-    let borealis_coopmat_spirv_blake3 = std::str::from_utf8(metadata_bytes)
+    let parsed_meta = std::str::from_utf8(metadata_bytes)
         .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .and_then(|v| {
-            v.get("borealis_coopmat_spirv_blake3")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        });
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let borealis_coopmat_spirv_blake3 = parsed_meta.as_ref().and_then(|v| {
+        v.get("borealis_coopmat_spirv_blake3")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
+    let apple_metal_msl31_nfat_blake3 = parsed_meta.as_ref().and_then(|v| {
+        v.get("apple_metal_msl31_nfat_blake3")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
 
     Ok(ParsedNpkgV3View {
         flags,
@@ -364,6 +388,7 @@ pub fn parse_npkg_v3_structure(npkg_bytes: &[u8]) -> Result<ParsedNpkgV3View<'_>
         proof_table_bytes,
         symbols,
         borealis_coopmat_spirv_blake3,
+        apple_metal_msl31_nfat_blake3,
     })
 }
 
@@ -447,6 +472,140 @@ pub fn parse_nfat_v3_spirv_slice(
     }
     Err(NobleNpkgAmxError::InvalidNfat(format!(
         "arch_id={expected_arch_id} not found in {slice_count}-slice NFAT v3"
+    )))
+}
+
+/// Fail-closed structural verifier for an emitted Noble Apple Metal 3.1 MSL compute slice.
+/// Enforces UTF-8, `#include <metal_stdlib>`, `using namespace metal;`, exact entry point
+/// signature, exact `[[buffer(0..=expected_storage_buffers)]]` bindings, balanced braces,
+/// and forbids inline assembly, preprocessor macros, and `reinterpret_cast`.
+pub fn verify_msl31_slice_structure<'a>(
+    expected_entry: &str,
+    expected_storage_buffers: usize,
+    msl_bytes: &'a [u8],
+) -> Result<&'a str, NobleNpkgAmxError> {
+    let src = std::str::from_utf8(msl_bytes)
+        .map_err(|e| NobleNpkgAmxError::InvalidNfat(format!("MSL slice non-utf8: {e}")))?;
+    if !src.contains("#include <metal_stdlib>") || !src.contains("using namespace metal;") {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "MSL slice `{expected_entry}` missing metal_stdlib preamble"
+        )));
+    }
+    let entry_pat = format!("kernel void {expected_entry}(");
+    if !src.contains(&entry_pat) {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "MSL slice missing expected entry `{entry_pat}`"
+        )));
+    }
+    for idx in 0..=expected_storage_buffers {
+        let pat = format!("[[buffer({idx})]]");
+        if !src.contains(&pat) {
+            return Err(NobleNpkgAmxError::InvalidNfat(format!(
+                "MSL slice `{expected_entry}` missing `{pat}`"
+            )));
+        }
+    }
+    let extra_pat = format!("[[buffer({})]]", expected_storage_buffers + 1);
+    if src.contains(&extra_pat) {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "MSL slice `{expected_entry}` declares unexpected extra `{extra_pat}`"
+        )));
+    }
+    for forbidden in ["asm(", "__asm", "#pragma", "#define", "reinterpret_cast"] {
+        if src.contains(forbidden) {
+            return Err(NobleNpkgAmxError::InvalidNfat(format!(
+                "MSL slice `{expected_entry}` contains forbidden token `{forbidden}`"
+            )));
+        }
+    }
+    let open = src.matches('{').count();
+    let close = src.matches('}').count();
+    if open == 0 || open != close {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "MSL slice `{expected_entry}` unbalanced braces ({open} vs {close})"
+        )));
+    }
+    Ok(src)
+}
+
+/// Pure-core fail-closed parser & structural Metal 3.1 MSL verifier for any single- or
+/// multi-slice Noble `NFAT` v3 Apple Metal container (`arch_id >= 1000`).
+pub fn parse_nfat_v3_metal_slice<'a>(
+    nfat_bytes: &'a [u8],
+    expected_arch_id: u32,
+    expected_entry: &str,
+    expected_storage_buffers: usize,
+) -> Result<ParsedNfatV3MetalSlice<'a>, NobleNpkgAmxError> {
+    if expected_arch_id < NFAT_ARCH_METAL_OFFSET {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "Apple Metal NFAT arch_id={expected_arch_id} below offset {NFAT_ARCH_METAL_OFFSET}"
+        )));
+    }
+    if nfat_bytes.len() < 16 {
+        return Err(NobleNpkgAmxError::Truncated("Apple Metal NFAT v3 header"));
+    }
+    if nfat_bytes[0..8] != NFAT_V3_MAGIC {
+        return Err(NobleNpkgAmxError::BadMagic("Apple Metal NFAT v3"));
+    }
+    let slice_count = read_u32_le(nfat_bytes, 8)? as usize;
+    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
+        return Err(NobleNpkgAmxError::InvalidNfat(
+            "expected slice_count >= 1 and zero reserved header bytes".into(),
+        ));
+    }
+    let dir_end = 16usize
+        .checked_add(slice_count.checked_mul(64).ok_or_else(|| {
+            NobleNpkgAmxError::InvalidNfat("Metal NFAT v3 directory size overflow".into())
+        })?)
+        .ok_or_else(|| {
+            NobleNpkgAmxError::InvalidNfat("Metal NFAT v3 directory offset overflow".into())
+        })?;
+    if nfat_bytes.len() < dir_end {
+        return Err(NobleNpkgAmxError::Truncated("Apple Metal NFAT v3 directory"));
+    }
+    for i in 0..slice_count {
+        let rec = 16 + i * 64;
+        let arch_id = read_u32_le(nfat_bytes, rec)?;
+        if arch_id != expected_arch_id {
+            continue;
+        }
+        if nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0]
+            || nfat_bytes[rec + 24..rec + 32] != [0u8; 8]
+        {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "non-zero reserved record bytes in Metal NFAT v3".into(),
+            ));
+        }
+        let slice_off = usize::try_from(read_u64_le(nfat_bytes, rec + 8)?)
+            .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_off overflow".into()))?;
+        let slice_len = usize::try_from(read_u64_le(nfat_bytes, rec + 16)?)
+            .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_len overflow".into()))?;
+        if slice_off < dir_end || !slice_off.is_multiple_of(16) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "Metal slice_off unaligned or overlaps directory".into(),
+            ));
+        }
+        let slice_end = slice_off
+            .checked_add(slice_len)
+            .ok_or_else(|| NobleNpkgAmxError::InvalidNfat("Metal slice extent overflow".into()))?;
+        if slice_end > nfat_bytes.len() || (slice_count == 1 && slice_end != nfat_bytes.len()) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "trailing bytes or truncated Metal slice".into(),
+            ));
+        }
+        let payload = &nfat_bytes[slice_off..slice_end];
+        let msl_source =
+            verify_msl31_slice_structure(expected_entry, expected_storage_buffers, payload)?;
+        let mut claimed_blake3 = [0u8; 32];
+        claimed_blake3.copy_from_slice(&nfat_bytes[rec + 32..rec + 64]);
+        return Ok(ParsedNfatV3MetalSlice {
+            arch_id,
+            claimed_blake3,
+            msl_source,
+        });
+    }
+    Err(NobleNpkgAmxError::InvalidNfat(format!(
+        "Apple Metal arch_id={expected_arch_id} not found in {slice_count}-slice NFAT v3"
     )))
 }
 
@@ -612,7 +771,7 @@ mod tests {
         symtab[s1 + 68..s1 + 72].copy_from_slice(&8u32.to_le_bytes());
         symtab[s1 + 80..s1 + 92].copy_from_slice(b"aarch64-neon");
 
-        let meta = br#"{"borealis_coopmat_spirv_blake3":"520a70c84f60cf226b8a90afdf1317f45890d5a5b678073b6c81bb68c7638176"}"#;
+        let meta = br#"{"borealis_coopmat_spirv_blake3":"520a70c84f60cf226b8a90afdf1317f45890d5a5b678073b6c81bb68c7638176","apple_metal_msl31_nfat_blake3":"8610cd64869938d872dd042ae6ccb46be74cb9719db3a351b1b24fc9ada5fdf1"}"#;
         let exec_text = [0u8; 16];
         let mut elf = vec![0u8; 64];
         elf[0..4].copy_from_slice(b"\x7FELF");
@@ -670,6 +829,10 @@ mod tests {
             view.borealis_coopmat_spirv_blake3.as_deref(),
             Some("520a70c84f60cf226b8a90afdf1317f45890d5a5b678073b6c81bb68c7638176")
         );
+        assert_eq!(
+            view.apple_metal_msl31_nfat_blake3.as_deref(),
+            Some("8610cd64869938d872dd042ae6ccb46be74cb9719db3a351b1b24fc9ada5fdf1")
+        );
 
         let mut bad_magic = valid.clone();
         bad_magic[4] = 2;
@@ -706,5 +869,34 @@ mod tests {
         let mut bad_spv = nfat;
         bad_spv[80] ^= 0xFF;
         assert!(parse_nfat_v3_spirv_slice(&bad_spv, NFAT_ARCH_BOREALIS_COOPMAT_32X32).is_err());
+    }
+
+    #[test]
+    fn parse_nfat_v3_metal_slice_roundtrip_and_fail_closed_controls() {
+        let msl = b"#include <metal_stdlib>\nusing namespace metal;\nkernel void noble_swiglu(\n    device float* b_g [[buffer(0)]],\n    device float* b_u [[buffer(1)]],\n    device float* b_o [[buffer(2)]],\n    constant uint* pc [[buffer(3)]]) { (void)b_g; (void)b_u; (void)b_o; (void)pc; }\n";
+        let arch = metal_arch_id(NFAT_ARCH_BOREALIS_SWIGLU);
+        let mut nfat = vec![0u8; 80 + msl.len()];
+        nfat[0..8].copy_from_slice(&NFAT_V3_MAGIC);
+        nfat[8..12].copy_from_slice(&1u32.to_le_bytes());
+        nfat[16..20].copy_from_slice(&arch.to_le_bytes());
+        nfat[24..32].copy_from_slice(&80u64.to_le_bytes());
+        nfat[32..40].copy_from_slice(&(msl.len() as u64).to_le_bytes());
+        nfat[80..].copy_from_slice(msl);
+
+        let parsed = parse_nfat_v3_metal_slice(&nfat, arch, "noble_swiglu", 3)
+            .expect("valid metal nfat v3 slice must parse");
+        assert_eq!(parsed.arch_id, 1013);
+        assert!(parsed.msl_source.contains("kernel void noble_swiglu("));
+
+        // Fail-closed controls: arch < 1000, wrong entry name, wrong buffer count, forbidden asm
+        assert!(parse_nfat_v3_metal_slice(&nfat, NFAT_ARCH_BOREALIS_SWIGLU, "noble_swiglu", 3).is_err());
+        assert!(parse_nfat_v3_metal_slice(&nfat, arch, "wrong_entry", 3).is_err());
+        assert!(parse_nfat_v3_metal_slice(&nfat, arch, "noble_swiglu", 2).is_err());
+        assert!(verify_msl31_slice_structure(
+            "noble_swiglu",
+            3,
+            b"#include <metal_stdlib>\nusing namespace metal;\nkernel void noble_swiglu(device float* a [[buffer(0)]], device float* b [[buffer(1)]], device float* c [[buffer(2)]], constant uint* pc [[buffer(3)]]) { asm(\"nop\"); }\n"
+        )
+        .is_err());
     }
 }

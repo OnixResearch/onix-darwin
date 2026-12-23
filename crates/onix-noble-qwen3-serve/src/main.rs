@@ -5,6 +5,7 @@
 //! for Apple M2 Ultra (`britton-mac-pro`).
 
 mod admit;
+mod metal;
 mod qwen3;
 mod tokenizer;
 mod vulkan;
@@ -19,7 +20,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::admit::{admit_noble_bundle, verify_and_exec_npkg_v3, NobleAdmissionAttestation};
+use crate::admit::{
+    admit_noble_bundle, admit_noble_metal_bundle, verify_and_exec_npkg_v3,
+    NobleAdmissionAttestation,
+};
 use crate::qwen3::{ModelConfig, NobleQwen3Engine};
 use crate::tokenizer::BpeTokenizer;
 
@@ -126,7 +130,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 48-shader Universal NFAT v3 SPIR-V 1.5, DeepSeek MLA + CoopMat 16x32 + Fused 2-Dispatch MoE + Continuous Batching + Radix Q4-KV + Suffix SpecDecode + Q2-MoE + Verified Tool + RLVR)",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 53-shader Borealis SPIR-V NFAT v3 [28/53 .nssa.gpu] + 29-shader Native Apple Metal 3.1 MSL NFAT v3, DeepSeek Absorbed MLA + CoopMat/simdgroup_matrix 16x32 + Fused MoE + Continuous Batching + Radix Q4-KV + Suffix SpecDecode + Verified Tool + RLVR)",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
                 "draft_model_config": state.draft_config,
@@ -413,6 +417,7 @@ fn main() -> Result<(), String> {
     let mut bench_sub4bit = false;
     let mut bench_batch = false;
     let mut autotune_mode = false;
+    let mut verify_metal_bundle = false;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -452,20 +457,43 @@ fn main() -> Result<(), String> {
             "--bench-sub4bit" => { bench_sub4bit = true; }
             "--bench-batch" => { bench_batch = true; }
             "--autotune" => { autotune_mode = true; }
+            "--verify-metal-bundle" => { verify_metal_bundle = true; }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
     }
 
-    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 53-shader NFAT v3 admission...");
+    if verify_metal_bundle {
+        let admitted_metal = admit_noble_metal_bundle(&bundle_dir)?;
+        assert_eq!(
+            admitted_metal.metal_msl_by_arch.len(),
+            admitted_metal.attestation.metal_shaders.len()
+        );
+        for &arch_id in admitted_metal.metal_msl_by_arch.keys() {
+            if metal::lookup_metal_contract(arch_id).is_none() {
+                return Err(format!("FAIL-CLOSED: missing Metal contract for arch_id={arch_id}"));
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&admitted_metal.attestation)
+                .map_err(|e| format!("serialize metal attestation: {e}"))?
+        );
+        return Ok(());
+    }
+
+    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 53-shader SPIR-V + 29-shader Metal 3.1 NFAT v3 admission...");
     let admitted = admit_noble_bundle(&bundle_dir)?;
     eprintln!(
-        "[onix-noble-qwen3-serve] ADMITTED: npkg={}B (b3={}) nfat3={}B (b3={}) shaders={} lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
+        "[onix-noble-qwen3-serve] ADMITTED: npkg={}B (b3={}) spirv_nfat3={}B (b3={}) spirv_shaders={} metal_nfat3={}B (metal_shaders={} pinned={}) lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
         admitted.attestation.npkg_v3_bytes,
         &admitted.attestation.npkg_v3_blake3[..16],
         admitted.attestation.nfat_v3_bytes,
         &admitted.attestation.nfat_v3_blake3[..16],
         admitted.attestation.shaders.len(),
+        admitted.attestation.metal_nfat_v3_bytes.unwrap_or(0),
+        admitted.attestation.metal_shaders_admitted,
+        admitted.attestation.lms_pinned_metal_nfat_match,
         admitted.attestation.lean4_replay_ms,
         admitted.attestation.lean4_replayed_symbols,
         admitted.attestation.tamper_self_test_rejected,
