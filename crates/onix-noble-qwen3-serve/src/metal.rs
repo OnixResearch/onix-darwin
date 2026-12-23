@@ -33,213 +33,64 @@ pub struct MetalKernelContract {
     pub local_size: [u32; 3],
 }
 
-/// Complete 29-slice Universal Apple Metal 3.1 Transformer Contract Table (`arch_id = 1011..=1058`).
-/// Covers 100% of Dense (`Qwen3`/`Llama`), Sparse MoE (`Qwen3-Coder-30B-A3B`), and Absorbed
-/// DeepSeek MLA (`arch_id = 1054..=1058`) plus hardware `simdgroup_matrix` Q4 GEMM (`1053`).
-pub const METAL_UNIVERSAL_SLICE_CONTRACTS: [MetalKernelContract; 29] = [
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(11),
-        spirv_arch_id: 11,
-        entry_name: "noble_qk_norm_rope_kv",
-        storage_buffers: 3,
-        local_size: [32, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(13),
-        spirv_arch_id: 13,
-        entry_name: "noble_swiglu",
-        storage_buffers: 3,
-        local_size: [256, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(14),
-        spirv_arch_id: 14,
-        entry_name: "noble_embed_q4",
-        storage_buffers: 4,
-        local_size: [32, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(16),
-        spirv_arch_id: 16,
-        entry_name: "noble_q4_gemv_uvec4_16lane_bf16",
-        storage_buffers: 5,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(19),
-        spirv_arch_id: 19,
-        entry_name: "noble_rmsnorm_vec4_bf16",
-        storage_buffers: 3,
-        local_size: [256, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(22),
-        spirv_arch_id: 22,
-        entry_name: "noble_gqa_attn_flash8_vec4",
-        storage_buffers: 4,
-        local_size: [32, 8, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(23),
-        spirv_arch_id: 23,
-        entry_name: "noble_argmax_vec4_f32",
-        storage_buffers: 2,
-        local_size: [512, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(25),
-        spirv_arch_id: 25,
-        entry_name: "noble_q4_fused_gate_up_swiglu_1row_uvec4_bf16",
-        storage_buffers: 8,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(31),
-        spirv_arch_id: 31,
-        entry_name: "noble_moe_topk_router_f32",
-        storage_buffers: 3,
-        local_size: [32, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(32),
-        spirv_arch_id: 32,
-        entry_name: "noble_rope_kv_nonorm_d128",
-        storage_buffers: 3,
-        local_size: [32, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(37),
-        spirv_arch_id: 37,
-        entry_name: "noble_kv_quant_q4_write",
-        storage_buffers: 3,
-        local_size: [32, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(38),
-        spirv_arch_id: 38,
-        entry_name: "noble_gqa_attn_flash8_q4kv_d128",
-        storage_buffers: 6,
-        local_size: [32, 8, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(39),
-        spirv_arch_id: 39,
-        entry_name: "noble_spec_verify_argmax_batch4_f32",
-        storage_buffers: 2,
-        local_size: [32, 16, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(40),
-        spirv_arch_id: 40,
-        entry_name: "noble_q8_gemv_bf16",
-        storage_buffers: 5,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(41),
-        spirv_arch_id: 41,
-        entry_name: "noble_moe_fused_gate_up_swiglu_q4_uvec4_bf16",
-        storage_buffers: 9,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(42),
-        spirv_arch_id: 42,
-        entry_name: "noble_moe_fused_down_reduce_q4_uvec4_bf16",
-        storage_buffers: 7,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(43),
-        spirv_arch_id: 43,
-        entry_name: "noble_q4_gemm_batch_uvec4_bf16",
-        storage_buffers: 5,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(44),
-        spirv_arch_id: 44,
-        entry_name: "noble_rmsnorm_batch_vec4_bf16",
-        storage_buffers: 3,
-        local_size: [256, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(45),
-        spirv_arch_id: 45,
-        entry_name: "noble_gqa_attn_flash8_q4kv_batch_d128",
-        storage_buffers: 7,
-        local_size: [32, 8, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(49),
-        spirv_arch_id: 49,
-        entry_name: "noble_bf16_gemv_vec4",
-        storage_buffers: 3,
-        local_size: [32, 2, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(50),
-        spirv_arch_id: 50,
-        entry_name: "noble_mla_qk_rope_d192_kv_pack",
-        storage_buffers: 6,
-        local_size: [32, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(51),
-        spirv_arch_id: 51,
-        entry_name: "noble_mla_attn_flash8_d192_v128",
-        storage_buffers: 4,
-        local_size: [32, 8, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(52),
-        spirv_arch_id: 52,
-        entry_name: "noble_mla_attn_flash8_q4kv_batch_d192_v128",
-        storage_buffers: 7,
-        local_size: [32, 8, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(53),
-        spirv_arch_id: 53,
-        entry_name: "noble_coopmat_q4_gemm_batch16_f32",
-        storage_buffers: 5,
-        local_size: [32, 4, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(54),
-        spirv_arch_id: 54,
-        entry_name: "noble_mla_kv_norm_rope_latent_write",
-        storage_buffers: 5,
-        local_size: [128, 1, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(55),
-        spirv_arch_id: 55,
-        entry_name: "noble_mla_q_absorb_rope_d576",
-        storage_buffers: 5,
-        local_size: [32, 4, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(56),
-        spirv_arch_id: 56,
-        entry_name: "noble_mla_latent_attn_flash8_d576",
-        storage_buffers: 4,
-        local_size: [32, 8, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(57),
-        spirv_arch_id: 57,
-        entry_name: "noble_mla_v_absorb_bf16",
-        storage_buffers: 3,
-        local_size: [32, 4, 1],
-    },
-    MetalKernelContract {
-        metal_arch_id: metal_arch_id(58),
-        spirv_arch_id: 58,
-        entry_name: "noble_residual_rmsnorm_vec4_bf16",
-        storage_buffers: 4,
-        local_size: [256, 1, 1],
-    },
+/// Complete 53-slice Universal Apple Metal 3.1 Transformer Contract Table (`arch_id = 1006..=1058`).
+/// Covers 100% (`49/49` `.nssa.gpu` compute + `4/4` hardware `simdgroup_matrix` GEMMs `1006..=1008, 1053`)
+/// of Dense (`Qwen3`/`Llama`), Sparse MoE (`Qwen3-Coder-30B`, Q4 & Q2), BitNet 1.58-bit, Batch16,
+/// and Absorbed DeepSeek MLA (`arch_id = 1054..=1058`).
+pub const METAL_UNIVERSAL_SLICE_CONTRACTS: [MetalKernelContract; 53] = [
+    MetalKernelContract { metal_arch_id: metal_arch_id(6), spirv_arch_id: 6, entry_name: "noble_coopmat_fp16_f32_gemm", storage_buffers: 3, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(7), spirv_arch_id: 7, entry_name: "noble_coopmat_32x32_fp16_f32_gemm", storage_buffers: 3, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(8), spirv_arch_id: 8, entry_name: "noble_coopmat_q4_f32_gemm", storage_buffers: 3, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(9), spirv_arch_id: 9, entry_name: "noble_q4_gemv_bf16", storage_buffers: 5, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(10), spirv_arch_id: 10, entry_name: "noble_rmsnorm_bf16", storage_buffers: 3, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(11), spirv_arch_id: 11, entry_name: "noble_qk_norm_rope_kv", storage_buffers: 3, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(12), spirv_arch_id: 12, entry_name: "noble_gqa_attn_decode", storage_buffers: 4, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(13), spirv_arch_id: 13, entry_name: "noble_swiglu", storage_buffers: 3, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(14), spirv_arch_id: 14, entry_name: "noble_embed_q4", storage_buffers: 4, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(15), spirv_arch_id: 15, entry_name: "noble_argmax_f32", storage_buffers: 2, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(16), spirv_arch_id: 16, entry_name: "noble_q4_gemv_uvec4_16lane_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(17), spirv_arch_id: 17, entry_name: "noble_q4_gemv_uvec4_2row_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(18), spirv_arch_id: 18, entry_name: "noble_q4_fused_gate_up_swiglu_uvec4_bf16", storage_buffers: 8, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(19), spirv_arch_id: 19, entry_name: "noble_rmsnorm_vec4_bf16", storage_buffers: 3, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(20), spirv_arch_id: 20, entry_name: "noble_q4_gemv_uvec4_4row_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(21), spirv_arch_id: 21, entry_name: "noble_q4_gemm_prefill4_uvec4_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(22), spirv_arch_id: 22, entry_name: "noble_gqa_attn_flash8_vec4", storage_buffers: 4, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(23), spirv_arch_id: 23, entry_name: "noble_argmax_vec4_f32", storage_buffers: 2, local_size: [512, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(24), spirv_arch_id: 24, entry_name: "noble_q4_gemv_uvec4_32lane_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(25), spirv_arch_id: 25, entry_name: "noble_q4_fused_gate_up_swiglu_1row_uvec4_bf16", storage_buffers: 8, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(26), spirv_arch_id: 26, entry_name: "noble_rmsnorm_reg_vec4_bf16", storage_buffers: 3, local_size: [128, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(27), spirv_arch_id: 27, entry_name: "noble_q4_gemv_uvec4_8lane_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(28), spirv_arch_id: 28, entry_name: "noble_q4_fused_gate_up_swiglu_8lane_uvec4_bf16", storage_buffers: 8, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(29), spirv_arch_id: 29, entry_name: "noble_q4_gemv_uvec4_8lane_2row_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(30), spirv_arch_id: 30, entry_name: "noble_moe_q4_gemv_uvec4_bf16", storage_buffers: 7, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(31), spirv_arch_id: 31, entry_name: "noble_moe_topk_router_f32", storage_buffers: 3, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(32), spirv_arch_id: 32, entry_name: "noble_rope_kv_nonorm_d128", storage_buffers: 3, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(33), spirv_arch_id: 33, entry_name: "noble_gqa_attn_flash8_d64", storage_buffers: 4, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(34), spirv_arch_id: 34, entry_name: "noble_rmsnorm_reg_vec4_4096_bf16", storage_buffers: 3, local_size: [128, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(35), spirv_arch_id: 35, entry_name: "noble_q2_gemv_uvec4_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(36), spirv_arch_id: 36, entry_name: "noble_ternary158_gemv_uvec4_bf16", storage_buffers: 4, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(37), spirv_arch_id: 37, entry_name: "noble_kv_quant_q4_write", storage_buffers: 3, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(38), spirv_arch_id: 38, entry_name: "noble_gqa_attn_flash8_q4kv_d128", storage_buffers: 6, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(39), spirv_arch_id: 39, entry_name: "noble_spec_verify_argmax_batch4_f32", storage_buffers: 2, local_size: [32, 16, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(40), spirv_arch_id: 40, entry_name: "noble_q8_gemv_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(41), spirv_arch_id: 41, entry_name: "noble_moe_fused_gate_up_swiglu_q4_uvec4_bf16", storage_buffers: 9, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(42), spirv_arch_id: 42, entry_name: "noble_moe_fused_down_reduce_q4_uvec4_bf16", storage_buffers: 7, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(43), spirv_arch_id: 43, entry_name: "noble_q4_gemm_batch_uvec4_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(44), spirv_arch_id: 44, entry_name: "noble_rmsnorm_batch_vec4_bf16", storage_buffers: 3, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(45), spirv_arch_id: 45, entry_name: "noble_gqa_attn_flash8_q4kv_batch_d128", storage_buffers: 7, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(46), spirv_arch_id: 46, entry_name: "noble_moe_fused_gate_up_swiglu_q2_uvec4_bf16", storage_buffers: 9, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(47), spirv_arch_id: 47, entry_name: "noble_moe_fused_down_reduce_q2_uvec4_bf16", storage_buffers: 7, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(48), spirv_arch_id: 48, entry_name: "noble_q4_gemm_batch16_uvec4_bf16", storage_buffers: 5, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(49), spirv_arch_id: 49, entry_name: "noble_bf16_gemv_vec4", storage_buffers: 3, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(50), spirv_arch_id: 50, entry_name: "noble_mla_qk_rope_d192_kv_pack", storage_buffers: 6, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(51), spirv_arch_id: 51, entry_name: "noble_mla_attn_flash8_d192_v128", storage_buffers: 4, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(52), spirv_arch_id: 52, entry_name: "noble_mla_attn_flash8_q4kv_batch_d192_v128", storage_buffers: 7, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(53), spirv_arch_id: 53, entry_name: "noble_coopmat_q4_gemm_batch16_f32", storage_buffers: 5, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(54), spirv_arch_id: 54, entry_name: "noble_mla_kv_norm_rope_latent_write", storage_buffers: 5, local_size: [128, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(55), spirv_arch_id: 55, entry_name: "noble_mla_q_absorb_rope_d576", storage_buffers: 5, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(56), spirv_arch_id: 56, entry_name: "noble_mla_latent_attn_flash8_d576", storage_buffers: 4, local_size: [32, 8, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(57), spirv_arch_id: 57, entry_name: "noble_mla_v_absorb_bf16", storage_buffers: 3, local_size: [32, 4, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(58), spirv_arch_id: 58, entry_name: "noble_residual_rmsnorm_vec4_bf16", storage_buffers: 4, local_size: [256, 1, 1] },
 ];
 
 /// Look up the Metal 3.1 kernel contract for a given `metal_arch_id` (`1011..=1058`).
@@ -582,6 +433,114 @@ pub mod macos_host {
             }
             Ok(())
         }
+
+        /// Begin a single-CommandBuffer / single-ComputeCommandEncoder batch matching Vulkan's
+        /// 1-submit/token architecture (all dispatches for an entire token share ONE encoder with
+        /// zero-overhead `MTLBarrierScopeBuffers` between dependent kernels).
+        pub fn begin_batch(&self) -> Result<MetalCommandBatch<'_>, String> {
+            let msg_id: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let cmd = unsafe { msg_id(self.queue, sel("commandBuffer")) };
+            if cmd.is_null() {
+                return Err("MTLCommandQueue commandBuffer returned nil".into());
+            }
+            let enc = unsafe { msg_id(cmd, sel("computeCommandEncoder")) };
+            if enc.is_null() {
+                return Err("MTLCommandBuffer computeCommandEncoder returned nil".into());
+            }
+            Ok(MetalCommandBatch {
+                ctx: self,
+                cmd,
+                enc,
+                dispatches: 0,
+            })
+        }
+    }
+
+    /// 1-CommandBuffer / 1-ComputeCommandEncoder batch for full-token zero-bubble Metal execution.
+    pub struct MetalCommandBatch<'a> {
+        ctx: &'a MetalContext,
+        cmd: ObjcId,
+        enc: ObjcId,
+        pub dispatches: usize,
+    }
+
+    impl MetalCommandBatch<'_> {
+        pub fn encode_dispatch(
+            &mut self,
+            metal_arch_id: u32,
+            grid: [u32; 3],
+            buffers: &[&MetalBuffer],
+            push_constants: [u32; 4],
+            emit_barrier: bool,
+        ) -> Result<(), String> {
+            let pipe = self
+                .ctx
+                .pipelines
+                .get(&metal_arch_id)
+                .ok_or_else(|| format!("Metal pipeline arch_id={metal_arch_id} not loaded"))?;
+            if buffers.len() != pipe.contract.storage_buffers {
+                return Err(format!(
+                    "Metal batch dispatch `{}` expected {} buffers, got {}",
+                    pipe.contract.entry_name,
+                    pipe.contract.storage_buffers,
+                    buffers.len()
+                ));
+            }
+            let set_pipe: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let set_buf: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, usize) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let set_bytes: unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void, usize, usize) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let barrier: unsafe extern "C" fn(ObjcId, ObjcSel, usize) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let dispatch: unsafe extern "C" fn(ObjcId, ObjcSel, MtlSize, MtlSize) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe {
+                set_pipe(self.enc, sel("setComputePipelineState:"), pipe.raw);
+                for (idx, b) in buffers.iter().enumerate() {
+                    set_buf(self.enc, sel("setBuffer:offset:atIndex:"), b.raw, 0, idx);
+                }
+                set_bytes(
+                    self.enc,
+                    sel("setBytes:length:atIndex:"),
+                    push_constants.as_ptr().cast::<c_void>(),
+                    16,
+                    pipe.contract.storage_buffers,
+                );
+                dispatch(
+                    self.enc,
+                    sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+                    MtlSize {
+                        width: grid[0] as usize,
+                        height: grid[1] as usize,
+                        depth: grid[2] as usize,
+                    },
+                    MtlSize {
+                        width: pipe.contract.local_size[0] as usize,
+                        height: pipe.contract.local_size[1] as usize,
+                        depth: pipe.contract.local_size[2] as usize,
+                    },
+                );
+                if emit_barrier {
+                    barrier(self.enc, sel("memoryBarrierWithScope:"), MTL_BARRIER_SCOPE_BUFFERS);
+                }
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        pub fn commit_and_wait(self) -> usize {
+            let msg_void: unsafe extern "C" fn(ObjcId, ObjcSel) =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe {
+                msg_void(self.enc, sel("endEncoding"));
+                msg_void(self.cmd, sel("commit"));
+                msg_void(self.cmd, sel("waitUntilCompleted"));
+            }
+            self.dispatches
+        }
     }
 
     impl Drop for MetalContext {
@@ -600,8 +559,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metal_universal_29_slice_contract_invariants() {
-        assert_eq!(METAL_UNIVERSAL_SLICE_CONTRACTS.len(), 29);
+    fn metal_universal_53_slice_contract_invariants() {
+        assert_eq!(METAL_UNIVERSAL_SLICE_CONTRACTS.len(), 53);
         let mut prev_id = 0u32;
         for c in METAL_UNIVERSAL_SLICE_CONTRACTS {
             assert!(c.metal_arch_id >= NFAT_ARCH_METAL_OFFSET);

@@ -97,13 +97,23 @@ pub const NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16: u32 = 57;
 pub const NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16: u32 = 58;
 
 /// Disjoint `NFAT` v3 architecture ID offset for native Apple Metal 3.1 MSL compute slices.
-/// Every Metal slice carries `arch_id = NFAT_ARCH_METAL_OFFSET + spirv_arch_id` (`1011..=1058`),
+/// Every Metal slice carries `arch_id = NFAT_ARCH_METAL_OFFSET + spirv_arch_id` (`1006..=1058`),
 /// strictly disjoint from the Vulkan SPIR-V 1.5 namespace (`6..=999`).
 pub const NFAT_ARCH_METAL_OFFSET: u32 = 1000;
+
+/// Disjoint `NFAT` v3 architecture ID offset for native NVIDIA Blackwell PTX 8.8 `sm_121a` slices.
+/// Every PTX slice carries `arch_id = NFAT_ARCH_PTX_OFFSET + spirv_arch_id` (`2006..=2058`),
+/// strictly disjoint from both Vulkan SPIR-V 1.5 (`< 1000`) and Apple Metal 3.1 (`1000..=1999`).
+pub const NFAT_ARCH_PTX_OFFSET: u32 = 2000;
 
 /// Map a canonical Borealis SPIR-V `arch_id` (`< 1000`) to its Apple Metal 3.1 `NFAT` v3 `arch_id`.
 pub const fn metal_arch_id(spirv_arch_id: u32) -> u32 {
     NFAT_ARCH_METAL_OFFSET + spirv_arch_id
+}
+
+/// Map a canonical Borealis SPIR-V `arch_id` (`< 1000`) to its Blackwell PTX 8.8 `NFAT` v3 `arch_id`.
+pub const fn ptx_arch_id(spirv_arch_id: u32) -> u32 {
+    NFAT_ARCH_PTX_OFFSET + spirv_arch_id
 }
 
 /// Symbol name of the Noble AMX v2 `INT8 x INT4-LUT -> INT32` (`16x64`) microkernel.
@@ -164,6 +174,8 @@ pub struct ParsedNpkgV3View<'a> {
     pub symbols: Vec<NpkgV3Symbol>,
     pub borealis_coopmat_spirv_blake3: Option<String>,
     pub apple_metal_msl31_nfat_blake3: Option<String>,
+    pub blackwell_ptx88_nfat_blake3: Option<String>,
+    pub gpu_vcgen_lean_cert_blake3: Option<String>,
 }
 
 /// Pure-core validated `NFAT` v3 Borealis `SPV_KHR_cooperative_matrix` SPIR-V 1.5 slice.
@@ -180,6 +192,14 @@ pub struct ParsedNfatV3MetalSlice<'a> {
     pub arch_id: u32,
     pub claimed_blake3: [u8; 32],
     pub msl_source: &'a str,
+}
+
+/// Pure-core validated `NFAT` v3 native NVIDIA Blackwell PTX 8.8 `sm_121a` compute shader slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedNfatV3PtxSlice<'a> {
+    pub arch_id: u32,
+    pub claimed_blake3: [u8; 32],
+    pub ptx_source: &'a str,
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, NobleNpkgAmxError> {
@@ -377,6 +397,16 @@ pub fn parse_npkg_v3_structure(npkg_bytes: &[u8]) -> Result<ParsedNpkgV3View<'_>
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     });
+    let blackwell_ptx88_nfat_blake3 = parsed_meta.as_ref().and_then(|v| {
+        v.get("blackwell_ptx88_nfat_blake3")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
+    let gpu_vcgen_lean_cert_blake3 = parsed_meta.as_ref().and_then(|v| {
+        v.get("gpu_vcgen_lean_cert_blake3")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
 
     Ok(ParsedNpkgV3View {
         flags,
@@ -389,6 +419,8 @@ pub fn parse_npkg_v3_structure(npkg_bytes: &[u8]) -> Result<ParsedNpkgV3View<'_>
         symbols,
         borealis_coopmat_spirv_blake3,
         apple_metal_msl31_nfat_blake3,
+        blackwell_ptx88_nfat_blake3,
+        gpu_vcgen_lean_cert_blake3,
     })
 }
 
@@ -606,6 +638,121 @@ pub fn parse_nfat_v3_metal_slice<'a>(
     }
     Err(NobleNpkgAmxError::InvalidNfat(format!(
         "Apple Metal arch_id={expected_arch_id} not found in {slice_count}-slice NFAT v3"
+    )))
+}
+
+/// Fail-closed structural verifier for an emitted Noble Blackwell PTX 8.8 `sm_121a` compute slice.
+pub fn verify_ptx88_slice_structure<'a>(
+    expected_entry: &str,
+    ptx_bytes: &'a [u8],
+) -> Result<&'a str, NobleNpkgAmxError> {
+    let src = std::str::from_utf8(ptx_bytes)
+        .map_err(|e| NobleNpkgAmxError::InvalidNfat(format!("PTX slice non-utf8: {e}")))?;
+    if !src.contains(".version ")
+        || !src.contains(".target sm_121a")
+        || !src.contains(".address_size 64")
+    {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "PTX slice `{expected_entry}` missing .version/.target sm_121a/.address_size 64"
+        )));
+    }
+    let entry_pat = format!(".visible .entry {expected_entry}(");
+    if !src.contains(&entry_pat) {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "PTX slice missing expected `{entry_pat}`"
+        )));
+    }
+    if !src.contains("ret;") {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "PTX slice `{expected_entry}` missing terminating ret;"
+        )));
+    }
+    let open = src.matches('{').count();
+    let close = src.matches('}').count();
+    if open == 0 || open != close {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "PTX slice `{expected_entry}` unbalanced braces ({open} vs {close})"
+        )));
+    }
+    Ok(src)
+}
+
+/// Pure-core fail-closed parser & structural Blackwell PTX 8.8 verifier for any single- or
+/// multi-slice Noble `NFAT` v3 Blackwell PTX container (`arch_id >= 2000`).
+pub fn parse_nfat_v3_ptx_slice<'a>(
+    nfat_bytes: &'a [u8],
+    expected_arch_id: u32,
+    expected_entry: &str,
+) -> Result<ParsedNfatV3PtxSlice<'a>, NobleNpkgAmxError> {
+    if expected_arch_id < NFAT_ARCH_PTX_OFFSET {
+        return Err(NobleNpkgAmxError::InvalidNfat(format!(
+            "Blackwell PTX NFAT arch_id={expected_arch_id} below offset {NFAT_ARCH_PTX_OFFSET}"
+        )));
+    }
+    if nfat_bytes.len() < 16 {
+        return Err(NobleNpkgAmxError::Truncated("Blackwell PTX NFAT v3 header"));
+    }
+    if nfat_bytes[0..8] != NFAT_V3_MAGIC {
+        return Err(NobleNpkgAmxError::BadMagic("Blackwell PTX NFAT v3"));
+    }
+    let slice_count = read_u32_le(nfat_bytes, 8)? as usize;
+    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
+        return Err(NobleNpkgAmxError::InvalidNfat(
+            "expected slice_count >= 1 and zero reserved header bytes".into(),
+        ));
+    }
+    let dir_end = 16usize
+        .checked_add(slice_count.checked_mul(64).ok_or_else(|| {
+            NobleNpkgAmxError::InvalidNfat("PTX NFAT v3 directory size overflow".into())
+        })?)
+        .ok_or_else(|| {
+            NobleNpkgAmxError::InvalidNfat("PTX NFAT v3 directory offset overflow".into())
+        })?;
+    if nfat_bytes.len() < dir_end {
+        return Err(NobleNpkgAmxError::Truncated("Blackwell PTX NFAT v3 directory"));
+    }
+    for i in 0..slice_count {
+        let rec = 16 + i * 64;
+        let arch_id = read_u32_le(nfat_bytes, rec)?;
+        if arch_id != expected_arch_id {
+            continue;
+        }
+        if nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0]
+            || nfat_bytes[rec + 24..rec + 32] != [0u8; 8]
+        {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "non-zero reserved record bytes in PTX NFAT v3".into(),
+            ));
+        }
+        let slice_off = usize::try_from(read_u64_le(nfat_bytes, rec + 8)?)
+            .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_off overflow".into()))?;
+        let slice_len = usize::try_from(read_u64_le(nfat_bytes, rec + 16)?)
+            .map_err(|_| NobleNpkgAmxError::InvalidNfat("slice_len overflow".into()))?;
+        if slice_off < dir_end || !slice_off.is_multiple_of(16) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "PTX slice_off unaligned or overlaps directory".into(),
+            ));
+        }
+        let slice_end = slice_off
+            .checked_add(slice_len)
+            .ok_or_else(|| NobleNpkgAmxError::InvalidNfat("PTX slice extent overflow".into()))?;
+        if slice_end > nfat_bytes.len() || (slice_count == 1 && slice_end != nfat_bytes.len()) {
+            return Err(NobleNpkgAmxError::InvalidNfat(
+                "trailing bytes or truncated PTX slice".into(),
+            ));
+        }
+        let payload = &nfat_bytes[slice_off..slice_end];
+        let ptx_source = verify_ptx88_slice_structure(expected_entry, payload)?;
+        let mut claimed_blake3 = [0u8; 32];
+        claimed_blake3.copy_from_slice(&nfat_bytes[rec + 32..rec + 64]);
+        return Ok(ParsedNfatV3PtxSlice {
+            arch_id,
+            claimed_blake3,
+            ptx_source,
+        });
+    }
+    Err(NobleNpkgAmxError::InvalidNfat(format!(
+        "Blackwell PTX arch_id={expected_arch_id} not found in {slice_count}-slice NFAT v3"
     )))
 }
 
