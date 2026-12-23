@@ -29,6 +29,7 @@ use crate::admit::{
 use crate::noble_store::{load_noble_artifacts, NobleArtifactSource};
 use crate::qwen3::{ModelConfig, NobleQwen3Engine};
 use crate::tokenizer::BpeTokenizer;
+use crate::vulkan::GpuBackendKind;
 
 struct AppState {
     artifact_source: NobleArtifactSource,
@@ -593,6 +594,7 @@ fn main() -> Result<(), String> {
     let mut autotune_mode = false;
     let mut verify_metal_bundle = false;
     let mut verify_ptx_bundle = false;
+    let mut backend_kind = GpuBackendKind::Auto;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -600,6 +602,7 @@ fn main() -> Result<(), String> {
         match args[i].as_str() {
             "--bundle-dir" => { i += 1; bundle_dir = PathBuf::from(&args[i]); }
             "--noble-store-dir" => { i += 1; noble_store_dir = Some(PathBuf::from(&args[i])); }
+            "--backend" => { i += 1; backend_kind = GpuBackendKind::parse(&args[i])?; }
             "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
             "--draft-model-dir" => { i += 1; draft_model_dir = Some(PathBuf::from(&args[i])); }
             "--tokenizer-path" => { i += 1; tokenizer_path = Some(PathBuf::from(&args[i])); }
@@ -699,7 +702,7 @@ fn main() -> Result<(), String> {
 
     let tok_file = tokenizer_path.unwrap_or_else(|| model_dir.join("tokenizer.json"));
     eprintln!(
-        "[onix-noble-qwen3-serve] Step 2/3: Loading BPE tokenizer ({}) & target model ({}) into Borealis Vulkan GPU...",
+        "[onix-noble-qwen3-serve] Step 2/3: Loading BPE tokenizer ({}) & target model ({}) into GPU...",
         tok_file.display(),
         model_dir.display()
     );
@@ -707,25 +710,27 @@ fn main() -> Result<(), String> {
     let mut engine = NobleQwen3Engine::load(
         &model_dir,
         &admitted,
+        backend_kind,
         max_seq,
         kv_quant_q4,
         moe_expert_quant_q2,
         kv_cache_dir.clone(),
     )?;
     let device_name = engine.vk.device_name.clone();
+    let backend_name = engine.vk.backend_name();
     let model_config = engine.config.clone();
     let stop_token_ids = tokenizer.stop_token_ids(&model_config.eos_token_ids);
 
     let (draft_engine_opt, draft_config) = if let Some(ref ddir) = draft_model_dir {
-        eprintln!("[onix-noble-qwen3-serve] Loading speculative draft model ({})...", ddir.display());
-        let d_eng = NobleQwen3Engine::load(ddir, &admitted, max_seq, kv_quant_q4, false, None)?;
+        eprintln!("[onix-noble-qwen3-serve] Loading speculative draft model ({}) with FP32 KV...", ddir.display());
+        let d_eng = NobleQwen3Engine::load(ddir, &admitted, backend_kind, max_seq, false, false, None)?;
         let d_cfg = d_eng.config.clone();
         (Some(d_eng), Some(d_cfg))
     } else {
         (None, None)
     };
     eprintln!(
-        "[onix-noble-qwen3-serve] GPU READY: device=\"{device_name}\" max_seq={max_seq} kv_q4={kv_quant_q4} moe_q2={moe_expert_quant_q2} suffix_spec={suffix_spec_enabled} spec_draft={}",
+        "[onix-noble-qwen3-serve] GPU READY: backend={backend_name} device=\"{device_name}\" max_seq={max_seq} kv_q4={kv_quant_q4} moe_q2={moe_expert_quant_q2} suffix_spec={suffix_spec_enabled} spec_draft={}",
         draft_config.is_some()
     );
 
@@ -819,39 +824,61 @@ fn main() -> Result<(), String> {
             return Ok(());
         }
         if let Some(ref draft) = draft_engine_opt {
-            // Optional shift-left greedy parity check against vanilla sequential decode
-            let vanilla_ids = if verify_spec_parity {
+            // Optional shift-left greedy parity check against exact batch_decode_step(B=1) reference
+            // (plus vanilla_auto timing for honest speedup comparison)
+            let (ref_ids, vanilla_tps, b1_tps) = if verify_spec_parity {
                 let mut v = Vec::new();
                 let mut t = engine.prefill_and_sample(&ids)?;
+                let t_vd = Instant::now();
                 for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
                     if stop_token_ids.contains(&t) { break; }
                     v.push(t);
                     if step + 1 >= max_gen_once || pos >= max_seq { break; }
                     t = engine.decode_step(t, pos)?;
                 }
-                Some(v)
+                let vt = if v.len() > 1 { ((v.len() - 1) as f64) / t_vd.elapsed().as_secs_f64() } else { 0.0 };
+                if engine.config.kv_quant_q4 || engine.config.mla_latent_absorb {
+                    let mut b1 = Vec::new();
+                    let mut bt = engine.prefill_and_sample(&ids)?;
+                    let t_b1 = Instant::now();
+                    for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
+                        if stop_token_ids.contains(&bt) { break; }
+                        b1.push(bt);
+                        if step + 1 >= max_gen_once || pos >= max_seq { break; }
+                        bt = engine.batch_decode_step(&[bt], &[pos as u32], &[0], true)?[0];
+                    }
+                    let b1t = if b1.len() > 1 { ((b1.len() - 1) as f64) / t_b1.elapsed().as_secs_f64() } else { 0.0 };
+                    (Some(b1), vt, b1t)
+                } else {
+                    (Some(v), vt, vt)
+                }
             } else {
-                None
+                (None, 0.0, 0.0)
             };
             let (gen_ids, stats) = engine.speculative_generate(draft, &ids, max_gen_once, &stop_token_ids)?;
-            let parity = vanilla_ids.as_ref().map(|v| *v == gen_ids);
+            let parity = ref_ids.as_ref().map(|v| *v == gen_ids);
             if parity == Some(false) {
                 return Err(format!(
-                    "FAIL-CLOSED SPEC PARITY MISMATCH: vanilla_len={} spec_len={}",
-                    vanilla_ids.as_ref().map_or(0, Vec::len),
+                    "FAIL-CLOSED SPEC PARITY MISMATCH: ref_len={} spec_len={}",
+                    ref_ids.as_ref().map_or(0, Vec::len),
                     gen_ids.len()
                 ));
             }
             println!(
-                "NOBLE_SPEC_ONCE: model={} prompt={}t ({:.1}ms) gen={}t ({:.2} tok/s) steps={} mean_acc={:.2} parity={:?}\nREPLY: {}",
+                "NOBLE_SPEC_ONCE: model={} backend={} prompt={}t ({:.1}ms) gen={}t ({:.2} tok/s) vanilla_auto={:.2} b1_ref={:.2} steps={} mean_acc={:.2} parity={:?} speedup_vs_auto={:.2}x speedup_vs_b1={:.2}x\nREPLY: {}",
                 model_id,
+                backend_name,
                 ids.len(),
                 stats.prefill_ms,
                 gen_ids.len(),
                 stats.decode_tok_s,
+                vanilla_tps,
+                b1_tps,
                 stats.target_verify_steps,
                 stats.mean_accepted_per_step,
                 parity,
+                if vanilla_tps > 0.0 { stats.decode_tok_s / vanilla_tps } else { 1.0 },
+                if b1_tps > 0.0 { stats.decode_tok_s / b1_tps } else { 1.0 },
                 tokenizer.decode(&gen_ids)
             );
             return Ok(());

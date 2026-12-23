@@ -123,6 +123,7 @@ pub(crate) struct NobleAdmissionAttestation {
 pub(crate) struct AdmittedNobleBundle {
     pub(crate) attestation: NobleAdmissionAttestation,
     pub(crate) spirv_by_arch: BTreeMap<u32, Vec<u8>>,
+    pub(crate) ptx_by_arch: BTreeMap<u32, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -413,14 +414,20 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
         };
 
     // 4c. Verify LMS-pinned 53-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container (arch 2006..=2058)
-    let (ptx_nfat_v3_bytes, ptx_nfat_v3_blake3, lms_pinned_ptx_nfat_match, ptx_shaders) =
+    let (ptx_nfat_v3_bytes, ptx_nfat_v3_blake3, lms_pinned_ptx_nfat_match, ptx_shaders, ptx_by_arch) =
         if let Some(pinned_ptx_hex) = parsed_npkg.blackwell_ptx88_nfat_blake3.as_deref() {
             let ptx_bytes =
                 get_req_artifact(&loaded.artifacts, "noble_blackwell_ptx88_sm121a.nfat3")?;
             let verified = verify_pinned_ptx_nfat_v3_bytes(ptx_bytes, pinned_ptx_hex)?;
-            (Some(verified.bytes), Some(verified.blake3_hex), true, verified.slices)
+            (
+                Some(verified.bytes),
+                Some(verified.blake3_hex),
+                true,
+                verified.slices,
+                verified.ptx_by_arch,
+            )
         } else {
-            (None, None, false, Vec::new())
+            (None, None, false, Vec::new(), BTreeMap::new())
         };
 
     // 4d. Verify LMS-pinned Lean 4.35 GPU VC certificate digest when present
@@ -475,6 +482,7 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
             ptx_shaders,
         },
         spirv_by_arch,
+        ptx_by_arch,
     })
 }
 
@@ -874,7 +882,17 @@ pub fn admit_noble_ptx_bundle(
 
 #[cfg(target_arch = "aarch64")]
 fn run_aarch64_amx_wx_self_test(npkg_bytes: &[u8]) -> Result<(bool, i64, i64), String> {
+    use onix_darwin_core::apple_amx::parse_apple_amx_cpuinfo;
     use onix_darwin_core::noble_npkg_amx::NobleAdmittedAmxV2;
+
+    // Non-Apple ARM64 hosts (e.g. NVIDIA Grace GB10) do not implement Apple Silicon AMX opcodes;
+    // keep full Lean 4.35 + LMS .npkg v3 admission active and skip Apple-only AMX execution cleanly.
+    let has_apple_amx = std::fs::read_to_string("/proc/cpuinfo")
+        .map(|s| parse_apple_amx_cpuinfo(&s))
+        .unwrap_or(false);
+    if !has_apple_amx {
+        return Ok((false, 0, 0));
+    }
 
     // SAFETY: `npkg_bytes` just passed full Lean 4.35 NoStdLeanKernel + SP 800-208 LMS admission above.
     let amx = unsafe { NobleAdmittedAmxV2::seal_rx_from_admitted_npkg_v3(npkg_bytes) }

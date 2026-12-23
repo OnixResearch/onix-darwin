@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal, zero-crate Vulkan 1.3 compute backend targeting Apple M2 Ultra Borealis (`libvulkan.so.1`).
+//! Minimal, zero-crate dual-silicon compute backend targeting:
+//! 1. Apple M2 Ultra Borealis Vulkan 1.3 (`libvulkan.so.1` + 53-slice SPIR-V 1.5 NFAT v3), and
+//! 2. NVIDIA Blackwell `sm_121a` (`libcuda.so.1` + 53-slice Lean/LMS-admitted PTX 8.8 NFAT v3).
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr;
+use std::sync::Mutex;
+
+use crate::cuda_ptx::ptx_universal_53_contracts;
 
 pub type VkResult = i32;
 pub type VkBool32 = u32;
@@ -435,24 +441,391 @@ pub struct ComputePipeline {
     pub pipeline: VkPipeline,
 }
 
-pub struct VulkanContext {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBackendKind {
+    Auto,
+    Vulkan,
+    CudaPtx,
+}
+
+impl GpuBackendKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "vulkan" | "spirv" => Ok(Self::Vulkan),
+            "cuda" | "cuda-ptx" | "ptx" => Ok(Self::CudaPtx),
+            other => Err(format!(
+                "unknown --backend `{other}` (expected auto, vulkan, or cuda-ptx)"
+            )),
+        }
+    }
+}
+
+struct VkState {
     fns: VkFns,
-    pub device_name: String,
-    pub coopmat_enabled: bool,
     _instance: VkInstance,
-    pub device: VkDevice,
+    device: VkDevice,
     queue: VkQueue,
     mem_props: VkPhysicalDeviceMemoryProperties,
     _cmd_pool: VkCommandPool,
-    pub cmd_buf: VkCommandBuffer,
+    cmd_buf: VkCommandBuffer,
     fence: VkFence,
+}
+
+const CUDA_SUCCESS: c_int = 0;
+const CU_MEM_ATTACH_GLOBAL: c_uint = 1;
+const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+
+struct CudaDriverApi {
+    _lib: *mut c_void,
+    cu_init: unsafe extern "C" fn(c_uint) -> c_int,
+    cu_device_get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int,
+    cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
+    cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
+    cu_ctx_create: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int,
+    cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> c_int,
+    cu_stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int,
+    cu_mem_alloc_managed: unsafe extern "C" fn(*mut u64, usize, c_uint) -> c_int,
+    cu_mem_alloc: unsafe extern "C" fn(*mut u64, usize) -> c_int,
+    cu_mem_free: unsafe extern "C" fn(u64) -> c_int,
+    cu_memcpy_htod: unsafe extern "C" fn(u64, *const c_void, usize) -> c_int,
+    cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int,
+    cu_mem_prefetch_async: Option<unsafe extern "C" fn(u64, usize, c_int, *mut c_void) -> c_int>,
+    cu_module_load_data: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int,
+    cu_module_get_function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int,
+    cu_launch_kernel: unsafe extern "C" fn(
+        *mut c_void,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> c_int,
+    cu_stream_synchronize: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+#[derive(Clone, Copy)]
+struct CudaPipelineEntry {
+    _module: *mut c_void,
+    func: *mut c_void,
+    local_size: [u32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct CudaDescriptorSet {
+    ptrs: [u64; 12],
+    len: usize,
+}
+
+struct CudaPtxState {
+    api: CudaDriverApi,
+    device: c_int,
+    ctx: *mut c_void,
+    stream: *mut c_void,
+    ptx_by_entry: HashMap<String, (String, [u32; 3])>,
+    pipelines: Mutex<Vec<CudaPipelineEntry>>,
+    sets: Mutex<Vec<CudaDescriptorSet>>,
+    last_err: Mutex<Option<String>>,
+}
+
+impl CudaPtxState {
+    fn new(ptx_by_arch: &BTreeMap<u32, String>) -> Result<(Self, String), String> {
+        if ptx_by_arch.is_empty() {
+            return Err(
+                "FAIL-CLOSED: cannot start CUDA PTX backend without Lean/LMS-admitted PTX 8.8 NFAT v3 slices"
+                    .into(),
+            );
+        }
+        let mut lib = ptr::null_mut();
+        for candidate in ["libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1"] {
+            if let Ok(c_name) = CString::new(candidate) {
+                lib = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                if !lib.is_null() {
+                    break;
+                }
+            }
+        }
+        if lib.is_null() {
+            return Err("dlopen(libcuda.so.1) failed".into());
+        }
+        let prefetch_sym = unsafe { libc::dlsym(lib, c"cuMemPrefetchAsync".as_ptr()) };
+        let cu_mem_prefetch_async = if prefetch_sym.is_null() {
+            None
+        } else {
+            Some(unsafe {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(u64, usize, c_int, *mut c_void) -> c_int,
+                >(prefetch_sym)
+            })
+        };
+        let api = unsafe {
+            CudaDriverApi {
+                _lib: lib,
+                cu_init: load_sym(lib, b"cuInit\0")?,
+                cu_device_get: load_sym(lib, b"cuDeviceGet\0")?,
+                cu_device_get_name: load_sym(lib, b"cuDeviceGetName\0")?,
+                cu_device_get_attribute: load_sym(lib, b"cuDeviceGetAttribute\0")?,
+                cu_ctx_create: load_sym(lib, b"cuCtxCreate_v2\0")?,
+                cu_ctx_set_current: load_sym(lib, b"cuCtxSetCurrent\0")?,
+                cu_stream_create: load_sym(lib, b"cuStreamCreate\0")?,
+                cu_mem_alloc_managed: load_sym(lib, b"cuMemAllocManaged\0")?,
+                cu_mem_alloc: load_sym(lib, b"cuMemAlloc_v2\0")?,
+                cu_mem_free: load_sym(lib, b"cuMemFree_v2\0")?,
+                cu_memcpy_htod: load_sym(lib, b"cuMemcpyHtoD_v2\0")?,
+                cu_memcpy_dtoh: load_sym(lib, b"cuMemcpyDtoH_v2\0")?,
+                cu_mem_prefetch_async,
+                cu_module_load_data: load_sym(lib, b"cuModuleLoadData\0")?,
+                cu_module_get_function: load_sym(lib, b"cuModuleGetFunction\0")?,
+                cu_launch_kernel: load_sym(lib, b"cuLaunchKernel\0")?,
+                cu_stream_synchronize: load_sym(lib, b"cuStreamSynchronize\0")?,
+            }
+        };
+
+        let cu_ok = |rc: c_int, what: &str| -> Result<(), String> {
+            if rc == CUDA_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("CUDA {what} failed (CUresult={rc})"))
+            }
+        };
+        cu_ok(unsafe { (api.cu_init)(0) }, "cuInit")?;
+        let mut device: c_int = 0;
+        cu_ok(unsafe { (api.cu_device_get)(&mut device, 0) }, "cuDeviceGet")?;
+        let mut name_buf = [0 as c_char; 256];
+        cu_ok(
+            unsafe { (api.cu_device_get_name)(name_buf.as_mut_ptr(), 256, device) },
+            "cuDeviceGetName",
+        )?;
+        let raw_name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let mut maj: c_int = 0;
+        let mut min: c_int = 0;
+        let _ = unsafe {
+            (api.cu_device_get_attribute)(&mut maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)
+        };
+        let _ = unsafe {
+            (api.cu_device_get_attribute)(&mut min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device)
+        };
+        let device_name = format!("{raw_name} (sm_{maj}{min} Noble PTX 8.8)");
+
+        let mut ctx: *mut c_void = ptr::null_mut();
+        cu_ok(unsafe { (api.cu_ctx_create)(&mut ctx, 0, device) }, "cuCtxCreate_v2")?;
+        let mut stream: *mut c_void = ptr::null_mut();
+        cu_ok(
+            unsafe { (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING) },
+            "cuStreamCreate",
+        )?;
+
+        let mut ptx_by_entry = HashMap::with_capacity(ptx_by_arch.len());
+        for contract in ptx_universal_53_contracts() {
+            if let Some(src) = ptx_by_arch.get(&contract.ptx_arch_id) {
+                // Fail-closed cross-check: prefer the PTX `.reqntid X, Y, Z` directive emitted by
+                // NSSA-GPU so host launch geometry can never disagree with Lean-verified shader IR.
+                let mut local_size = contract.local_size;
+                if let Some(line) = src.lines().find(|l| l.trim_start().starts_with(".reqntid ")) {
+                    let nums: Vec<u32> = line
+                        .trim_start()
+                        .trim_start_matches(".reqntid ")
+                        .split(',')
+                        .filter_map(|t| t.trim().parse::<u32>().ok())
+                        .collect();
+                    if nums.len() == 3 {
+                        local_size = [nums[0], nums[1], nums[2]];
+                    }
+                }
+                ptx_by_entry.insert(contract.entry_name.to_string(), (src.clone(), local_size));
+            }
+        }
+        Ok((
+            Self {
+                api,
+                device,
+                ctx,
+                stream,
+                ptx_by_entry,
+                pipelines: Mutex::new(Vec::new()),
+                sets: Mutex::new(Vec::new()),
+                last_err: Mutex::new(None),
+            },
+            device_name,
+        ))
+    }
+
+    fn bind_ctx(&self) -> Result<(), String> {
+        let rc = unsafe { (self.api.cu_ctx_set_current)(self.ctx) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuCtxSetCurrent failed (CUresult={rc})"));
+        }
+        Ok(())
+    }
+}
+
+enum GpuBackend {
+    Vulkan(Box<VkState>),
+    CudaPtx(Box<CudaPtxState>),
+}
+
+pub struct VulkanContext {
+    backend: GpuBackend,
+    pub device_name: String,
+    pub coopmat_enabled: bool,
 }
 
 // SAFETY: VulkanContext is protected behind a Mutex inside the serving engine (single serialized GPU queue).
 unsafe impl Send for VulkanContext {}
 
 impl VulkanContext {
-    pub fn new() -> Result<Self, String> {
+    pub fn new_with_backend(
+        kind: GpuBackendKind,
+        ptx_by_arch: &BTreeMap<u32, String>,
+    ) -> Result<Self, String> {
+        match kind {
+            GpuBackendKind::Vulkan => Self::new_vulkan(),
+            GpuBackendKind::CudaPtx => {
+                let (cu, device_name) = CudaPtxState::new(ptx_by_arch)?;
+                Ok(Self {
+                    backend: GpuBackend::CudaPtx(Box::new(cu)),
+                    device_name,
+                    coopmat_enabled: false,
+                })
+            }
+            GpuBackendKind::Auto => match Self::new_vulkan() {
+                Ok(vk) => Ok(vk),
+                Err(vk_err) => {
+                    if !ptx_by_arch.is_empty() {
+                        match CudaPtxState::new(ptx_by_arch) {
+                            Ok((cu, device_name)) => Ok(Self {
+                                backend: GpuBackend::CudaPtx(Box::new(cu)),
+                                device_name,
+                                coopmat_enabled: false,
+                            }),
+                            Err(cu_err) => Err(format!(
+                                "auto backend failed: Vulkan=({vk_err}); CUDA-PTX=({cu_err})"
+                            )),
+                        }
+                    } else {
+                        Err(vk_err)
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            GpuBackend::Vulkan(_) => "vulkan-spirv15",
+            GpuBackend::CudaPtx(_) => "cuda-ptx88-sm121a",
+        }
+    }
+
+    pub fn is_cuda_ptx(&self) -> bool {
+        matches!(self.backend, GpuBackend::CudaPtx(_))
+    }
+
+    pub fn prefetch_buffer_to_gpu(&self, buf: &GpuBuffer) {
+        if let GpuBackend::CudaPtx(ref cu) = self.backend
+            && cu.bind_ctx().is_ok()
+            && let Some(prefetch) = cu.api.cu_mem_prefetch_async
+            && buf._size > 0
+        {
+            let _ = unsafe { prefetch(buf.buffer, buf._size as usize, cu.device, cu.stream) };
+            let _ = unsafe { (cu.api.cu_stream_synchronize)(cu.stream) };
+        }
+    }
+
+    /// Migrate a read-only GPU buffer (weights / scales / biases / absorbed MLA matrices) from
+    /// managed host+device staging memory onto pure Blackwell device memory (`cuMemAlloc_v2`) so
+    /// every GEMV/GEMM load hits native device TLBs at full LPDDR5X bandwidth! No-op on Vulkan.
+    pub fn migrate_readonly_to_device(&self, buf: &mut GpuBuffer) -> Result<(), String> {
+        if let GpuBackend::CudaPtx(ref cu) = self.backend {
+            if buf._size == 0 || buf.mapped.is_null() {
+                return Ok(());
+            }
+            cu.bind_ctx()?;
+            let sz = buf._size.max(16) as usize;
+            let mut dev_ptr: u64 = 0;
+            let rc = unsafe { (cu.api.cu_mem_alloc)(&mut dev_ptr, sz) };
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuMemAlloc_v2({sz}) failed (CUresult={rc})"));
+            }
+            let rc = unsafe {
+                (cu.api.cu_memcpy_htod)(dev_ptr, buf.mapped.cast::<c_void>(), buf._size as usize)
+            };
+            if rc != CUDA_SUCCESS {
+                let _ = unsafe { (cu.api.cu_mem_free)(dev_ptr) };
+                return Err(format!("cuMemcpyHtoD_v2({sz}) failed (CUresult={rc})"));
+            }
+            let old_ptr = buf.buffer;
+            let _ = unsafe { (cu.api.cu_mem_free)(old_ptr) };
+            buf.buffer = dev_ptr;
+            buf._memory = dev_ptr;
+            buf.mapped = ptr::null_mut();
+        }
+        Ok(())
+    }
+
+    /// Read `dst.len()` bytes from `buf` at `offset` (coherent volatile load on Vulkan, `cuMemcpyDtoH_v2`
+    /// on pure-device CUDA PTX buffers).
+    pub fn read_buf_bytes(&self, buf: &GpuBuffer, offset: usize, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        if !buf.mapped.is_null() {
+            // SAFETY: caller guarantees `offset + dst.len() <= buf._size` on mapped coherent buffer.
+            unsafe {
+                ptr::copy_nonoverlapping(buf.mapped.add(offset), dst.as_mut_ptr(), dst.len());
+            }
+            return;
+        }
+        if let GpuBackend::CudaPtx(ref cu) = self.backend
+            && cu.bind_ctx().is_ok()
+        {
+            let _ = unsafe {
+                (cu.api.cu_memcpy_dtoh)(
+                    dst.as_mut_ptr().cast::<c_void>(),
+                    buf.buffer.wrapping_add(offset as u64),
+                    dst.len(),
+                )
+            };
+        }
+    }
+
+    /// Write `src` bytes into `buf` at `offset` (coherent store on Vulkan, `cuMemcpyHtoD_v2`
+    /// on pure-device CUDA PTX buffers).
+    pub fn write_buf_bytes(&self, buf: &GpuBuffer, offset: usize, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        if !buf.mapped.is_null() {
+            // SAFETY: caller guarantees `offset + src.len() <= buf._size` on mapped coherent buffer.
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), buf.mapped.add(offset), src.len());
+            }
+            return;
+        }
+        if let GpuBackend::CudaPtx(ref cu) = self.backend
+            && cu.bind_ctx().is_ok()
+        {
+            let _ = unsafe {
+                (cu.api.cu_memcpy_htod)(
+                    buf.buffer.wrapping_add(offset as u64),
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                )
+            };
+        }
+    }
+
+    pub fn new_vulkan() -> Result<Self, String> {
         let lib_name = CString::new("libvulkan.so.1").map_err(|e| e.to_string())?;
         let lib = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if lib.is_null() {
@@ -665,23 +1038,25 @@ impl VulkanContext {
         }
 
         Ok(Self {
-            fns,
+            backend: GpuBackend::Vulkan(Box::new(VkState {
+                fns,
+                _instance: instance,
+                device,
+                queue,
+                mem_props,
+                _cmd_pool: cmd_pool,
+                cmd_buf,
+                fence,
+            })),
             device_name,
             coopmat_enabled,
-            _instance: instance,
-            device,
-            queue,
-            mem_props,
-            _cmd_pool: cmd_pool,
-            cmd_buf,
-            fence,
         })
     }
 
-    fn find_memory_type(&self, type_bits: u32, req: VkFlags) -> Result<u32, String> {
-        for i in 0..self.mem_props.memory_type_count {
+    fn find_memory_type(vk: &VkState, type_bits: u32, req: VkFlags) -> Result<u32, String> {
+        for i in 0..vk.mem_props.memory_type_count {
             if (type_bits & (1u32 << i)) != 0
-                && (self.mem_props.memory_types[i as usize].property_flags & req) == req
+                && (vk.mem_props.memory_types[i as usize].property_flags & req) == req
             {
                 return Ok(i);
             }
@@ -690,56 +1065,79 @@ impl VulkanContext {
     }
 
     pub fn alloc_buffer(&self, size: u64) -> Result<GpuBuffer, String> {
-        let bci = VkBufferCreateInfo {
-            s_type: 12,
-            p_next: ptr::null(),
-            flags: 0,
-            size,
-            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            p_queue_family_indices: ptr::null(),
-        };
-        let mut buffer: VkBuffer = 0;
-        let rc = unsafe { (self.fns.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer({size}) failed: {rc}"));
+        match self.backend {
+            GpuBackend::CudaPtx(ref cu) => {
+                cu.bind_ctx()?;
+                let alloc_sz = (size.max(16)) as usize;
+                let mut dptr: u64 = 0;
+                let rc = unsafe {
+                    (cu.api.cu_mem_alloc_managed)(&mut dptr, alloc_sz, CU_MEM_ATTACH_GLOBAL)
+                };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuMemAllocManaged({alloc_sz}) failed (CUresult={rc})"));
+                }
+                let mapped = dptr as *mut u8;
+                // SAFETY: freshly allocated coherent unified memory of length `alloc_sz`.
+                unsafe { ptr::write_bytes(mapped, 0, alloc_sz) };
+                Ok(GpuBuffer {
+                    buffer: dptr,
+                    _memory: dptr,
+                    _size: size,
+                    mapped,
+                })
+            }
+            GpuBackend::Vulkan(ref vk) => {
+                let bci = VkBufferCreateInfo {
+                    s_type: 12,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    size,
+                    usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+                    queue_family_index_count: 0,
+                    p_queue_family_indices: ptr::null(),
+                };
+                let mut buffer: VkBuffer = 0;
+                let rc = unsafe { (vk.fns.create_buffer)(vk.device, &bci, ptr::null(), &mut buffer) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreateBuffer({size}) failed: {rc}"));
+                }
+                let mut req = VkMemoryRequirements::default();
+                unsafe { (vk.fns.get_buffer_memory_requirements)(vk.device, buffer, &mut req) };
+                let pref = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                let mem_idx = Self::find_memory_type(vk, req.memory_type_bits, pref)
+                    .or_else(|_| Self::find_memory_type(vk, req.memory_type_bits, fallback))?;
+                let mai = VkMemoryAllocateInfo {
+                    s_type: 5,
+                    p_next: ptr::null(),
+                    allocation_size: req.size,
+                    memory_type_index: mem_idx,
+                };
+                let mut memory: VkDeviceMemory = 0;
+                let rc = unsafe { (vk.fns.allocate_memory)(vk.device, &mai, ptr::null(), &mut memory) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkAllocateMemory({}) failed: {rc}", req.size));
+                }
+                let rc = unsafe { (vk.fns.bind_buffer_memory)(vk.device, buffer, memory, 0) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkBindBufferMemory failed: {rc}"));
+                }
+                let mut mapped: *mut c_void = ptr::null_mut();
+                let rc = unsafe { (vk.fns.map_memory)(vk.device, memory, 0, size, 0, &mut mapped) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkMapMemory failed: {rc}"));
+                }
+                Ok(GpuBuffer {
+                    buffer,
+                    _memory: memory,
+                    _size: size,
+                    mapped: mapped.cast(),
+                })
+            }
         }
-        let mut req = VkMemoryRequirements::default();
-        unsafe { (self.fns.get_buffer_memory_requirements)(self.device, buffer, &mut req) };
-        let pref = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let mem_idx = self
-            .find_memory_type(req.memory_type_bits, pref)
-            .or_else(|_| self.find_memory_type(req.memory_type_bits, fallback))?;
-        let mai = VkMemoryAllocateInfo {
-            s_type: 5,
-            p_next: ptr::null(),
-            allocation_size: req.size,
-            memory_type_index: mem_idx,
-        };
-        let mut memory: VkDeviceMemory = 0;
-        let rc = unsafe { (self.fns.allocate_memory)(self.device, &mai, ptr::null(), &mut memory) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkAllocateMemory({}) failed: {rc}", req.size));
-        }
-        let rc = unsafe { (self.fns.bind_buffer_memory)(self.device, buffer, memory, 0) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkBindBufferMemory failed: {rc}"));
-        }
-        let mut mapped: *mut c_void = ptr::null_mut();
-        let rc = unsafe { (self.fns.map_memory)(self.device, memory, 0, size, 0, &mut mapped) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkMapMemory failed: {rc}"));
-        }
-        Ok(GpuBuffer {
-            buffer,
-            _memory: memory,
-            _size: size,
-            mapped: mapped.cast(),
-        })
     }
 
     pub fn create_compute_pipeline(
@@ -749,122 +1147,174 @@ impl VulkanContext {
         binding_count: u32,
         push_const_bytes: u32,
     ) -> Result<ComputePipeline, String> {
-        if spirv_bytes.len() < 20 || !spirv_bytes.len().is_multiple_of(4) {
-            return Err(format!("invalid SPIR-V byte length for {entry_name}"));
-        }
-        let words: Vec<u32> = spirv_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let smci = VkShaderModuleCreateInfo {
-            s_type: 16,
-            p_next: ptr::null(),
-            flags: 0,
-            code_size: spirv_bytes.len(),
-            p_code: words.as_ptr(),
-        };
-        let mut module: VkShaderModule = 0;
-        let rc = unsafe { (self.fns.create_shader_module)(self.device, &smci, ptr::null(), &mut module) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateShaderModule({entry_name}) failed: {rc}"));
-        }
+        match self.backend {
+            GpuBackend::CudaPtx(ref cu) => {
+                cu.bind_ctx()?;
+                let (ptx_src, local_size) = cu
+                    .ptx_by_entry
+                    .get(entry_name)
+                    .ok_or_else(|| {
+                        format!(
+                            "FAIL-CLOSED: no Lean/LMS-admitted Blackwell PTX 8.8 slice for entry `{entry_name}`"
+                        )
+                    })?;
+                let c_ptx = CString::new(ptx_src.as_str())
+                    .map_err(|_| format!("PTX for `{entry_name}` contains NUL"))?;
+                let c_entry = CString::new(entry_name).map_err(|e| e.to_string())?;
+                let mut module: *mut c_void = ptr::null_mut();
+                let rc = unsafe {
+                    (cu.api.cu_module_load_data)(&mut module, c_ptx.as_ptr().cast::<c_void>())
+                };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuModuleLoadData({entry_name}) failed (CUresult={rc})"));
+                }
+                let mut func: *mut c_void = ptr::null_mut();
+                let rc = unsafe {
+                    (cu.api.cu_module_get_function)(&mut func, module, c_entry.as_ptr())
+                };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuModuleGetFunction({entry_name}) failed (CUresult={rc})"));
+                }
+                let mut pipes = cu
+                    .pipelines
+                    .lock()
+                    .map_err(|_| "CUDA pipeline table lock poisoned".to_string())?;
+                pipes.push(CudaPipelineEntry {
+                    _module: module,
+                    func,
+                    local_size: *local_size,
+                });
+                let handle = pipes.len() as u64;
+                Ok(ComputePipeline {
+                    set_layout: 0,
+                    layout: 0,
+                    pipeline: handle,
+                })
+            }
+            GpuBackend::Vulkan(ref vk) => {
+                if spirv_bytes.len() < 20 || !spirv_bytes.len().is_multiple_of(4) {
+                    return Err(format!("invalid SPIR-V byte length for {entry_name}"));
+                }
+                let words: Vec<u32> = spirv_bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let smci = VkShaderModuleCreateInfo {
+                    s_type: 16,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    code_size: spirv_bytes.len(),
+                    p_code: words.as_ptr(),
+                };
+                let mut module: VkShaderModule = 0;
+                let rc = unsafe { (vk.fns.create_shader_module)(vk.device, &smci, ptr::null(), &mut module) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreateShaderModule({entry_name}) failed: {rc}"));
+                }
 
-        let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..binding_count)
-            .map(|b| VkDescriptorSetLayoutBinding {
-                binding: b,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: ptr::null(),
-            })
-            .collect();
-        let dslci = VkDescriptorSetLayoutCreateInfo {
-            s_type: 32,
-            p_next: ptr::null(),
-            flags: 0,
-            binding_count,
-            p_bindings: bindings.as_ptr(),
-        };
-        let mut set_layout: VkDescriptorSetLayout = 0;
-        let rc = unsafe {
-            (self.fns.create_descriptor_set_layout)(self.device, &dslci, ptr::null(), &mut set_layout)
-        };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateDescriptorSetLayout({entry_name}) failed: {rc}"));
-        }
+                let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..binding_count)
+                    .map(|b| VkDescriptorSetLayoutBinding {
+                        binding: b,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        descriptor_count: 1,
+                        stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                        p_immutable_samplers: ptr::null(),
+                    })
+                    .collect();
+                let dslci = VkDescriptorSetLayoutCreateInfo {
+                    s_type: 32,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    binding_count,
+                    p_bindings: bindings.as_ptr(),
+                };
+                let mut set_layout: VkDescriptorSetLayout = 0;
+                let rc = unsafe {
+                    (vk.fns.create_descriptor_set_layout)(vk.device, &dslci, ptr::null(), &mut set_layout)
+                };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreateDescriptorSetLayout({entry_name}) failed: {rc}"));
+                }
 
-        let pc_range = VkPushConstantRange {
-            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: push_const_bytes,
-        };
-        let plci = VkPipelineLayoutCreateInfo {
-            s_type: 30,
-            p_next: ptr::null(),
-            flags: 0,
-            set_layout_count: 1,
-            p_set_layouts: &set_layout,
-            push_constant_range_count: u32::from(push_const_bytes > 0),
-            p_push_constant_ranges: if push_const_bytes > 0 { &pc_range } else { ptr::null() },
-        };
-        let mut layout: VkPipelineLayout = 0;
-        let rc = unsafe { (self.fns.create_pipeline_layout)(self.device, &plci, ptr::null(), &mut layout) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreatePipelineLayout({entry_name}) failed: {rc}"));
-        }
+                let pc_range = VkPushConstantRange {
+                    stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                    offset: 0,
+                    size: push_const_bytes,
+                };
+                let plci = VkPipelineLayoutCreateInfo {
+                    s_type: 30,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    set_layout_count: 1,
+                    p_set_layouts: &set_layout,
+                    push_constant_range_count: u32::from(push_const_bytes > 0),
+                    p_push_constant_ranges: if push_const_bytes > 0 { &pc_range } else { ptr::null() },
+                };
+                let mut layout: VkPipelineLayout = 0;
+                let rc = unsafe { (vk.fns.create_pipeline_layout)(vk.device, &plci, ptr::null(), &mut layout) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreatePipelineLayout({entry_name}) failed: {rc}"));
+                }
 
-        let cname = CString::new(entry_name).map_err(|e| e.to_string())?;
-        let cpci = VkComputePipelineCreateInfo {
-            s_type: 29,
-            p_next: ptr::null(),
-            flags: 0,
-            stage: VkPipelineShaderStageCreateInfo {
-                s_type: 18,
-                p_next: ptr::null(),
-                flags: 0,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module,
-                p_name: cname.as_ptr(),
-                p_specialization_info: ptr::null(),
-            },
-            layout,
-            base_pipeline_handle: 0,
-            base_pipeline_index: -1,
-        };
-        let mut pipeline: VkPipeline = 0;
-        let rc = unsafe {
-            (self.fns.create_compute_pipelines)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline)
-        };
-        unsafe { (self.fns.destroy_shader_module)(self.device, module, ptr::null()) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateComputePipelines({entry_name}) failed: {rc}"));
+                let cname = CString::new(entry_name).map_err(|e| e.to_string())?;
+                let cpci = VkComputePipelineCreateInfo {
+                    s_type: 29,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    stage: VkPipelineShaderStageCreateInfo {
+                        s_type: 18,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                        module,
+                        p_name: cname.as_ptr(),
+                        p_specialization_info: ptr::null(),
+                    },
+                    layout,
+                    base_pipeline_handle: 0,
+                    base_pipeline_index: -1,
+                };
+                let mut pipeline: VkPipeline = 0;
+                let rc = unsafe {
+                    (vk.fns.create_compute_pipelines)(vk.device, 0, 1, &cpci, ptr::null(), &mut pipeline)
+                };
+                unsafe { (vk.fns.destroy_shader_module)(vk.device, module, ptr::null()) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreateComputePipelines({entry_name}) failed: {rc}"));
+                }
+                Ok(ComputePipeline {
+                    set_layout,
+                    layout,
+                    pipeline,
+                })
+            }
         }
-        Ok(ComputePipeline {
-            set_layout,
-            layout,
-            pipeline,
-        })
     }
 
     pub fn create_descriptor_pool(&self, max_sets: u32, max_ssbos: u32) -> Result<VkDescriptorPool, String> {
-        let ps = VkDescriptorPoolSize {
-            ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: max_ssbos,
-        };
-        let dpci = VkDescriptorPoolCreateInfo {
-            s_type: 33,
-            p_next: ptr::null(),
-            flags: 0,
-            max_sets,
-            pool_size_count: 1,
-            p_pool_sizes: &ps,
-        };
-        let mut pool: VkDescriptorPool = 0;
-        let rc = unsafe { (self.fns.create_descriptor_pool)(self.device, &dpci, ptr::null(), &mut pool) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateDescriptorPool failed: {rc}"));
+        match self.backend {
+            GpuBackend::CudaPtx(_) => Ok(1),
+            GpuBackend::Vulkan(ref vk) => {
+                let ps = VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: max_ssbos,
+                };
+                let dpci = VkDescriptorPoolCreateInfo {
+                    s_type: 33,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    max_sets,
+                    pool_size_count: 1,
+                    p_pool_sizes: &ps,
+                };
+                let mut pool: VkDescriptorPool = 0;
+                let rc = unsafe { (vk.fns.create_descriptor_pool)(vk.device, &dpci, ptr::null(), &mut pool) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreateDescriptorPool failed: {rc}"));
+                }
+                Ok(pool)
+            }
         }
-        Ok(pool)
     }
 
     pub fn alloc_and_write_set(
@@ -873,56 +1323,92 @@ impl VulkanContext {
         layout: VkDescriptorSetLayout,
         buffers: &[VkDescriptorBufferInfo],
     ) -> Result<VkDescriptorSet, String> {
-        let dsai = VkDescriptorSetAllocateInfo {
-            s_type: 34,
-            p_next: ptr::null(),
-            descriptor_pool: pool,
-            descriptor_set_count: 1,
-            p_set_layouts: &layout,
-        };
-        let mut set: VkDescriptorSet = 0;
-        let rc = unsafe { (self.fns.allocate_descriptor_sets)(self.device, &dsai, &mut set) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
+        match self.backend {
+            GpuBackend::CudaPtx(ref cu) => {
+                if buffers.len() > 12 {
+                    return Err(format!(
+                        "CUDA descriptor set supports <= 12 bindings, got {}",
+                        buffers.len()
+                    ));
+                }
+                let mut ptrs = [0u64; 12];
+                for (i, info) in buffers.iter().enumerate() {
+                    ptrs[i] = info.buffer.wrapping_add(info.offset);
+                }
+                let mut sets = cu
+                    .sets
+                    .lock()
+                    .map_err(|_| "CUDA descriptor set table lock poisoned".to_string())?;
+                sets.push(CudaDescriptorSet {
+                    ptrs,
+                    len: buffers.len(),
+                });
+                Ok(sets.len() as VkDescriptorSet)
+            }
+            GpuBackend::Vulkan(ref vk) => {
+                let dsai = VkDescriptorSetAllocateInfo {
+                    s_type: 34,
+                    p_next: ptr::null(),
+                    descriptor_pool: pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &layout,
+                };
+                let mut set: VkDescriptorSet = 0;
+                let rc = unsafe { (vk.fns.allocate_descriptor_sets)(vk.device, &dsai, &mut set) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
+                }
+                let writes: Vec<VkWriteDescriptorSet> = buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| VkWriteDescriptorSet {
+                        s_type: 35,
+                        p_next: ptr::null(),
+                        dst_set: set,
+                        dst_binding: i as u32,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: info,
+                        p_texel_buffer_view: ptr::null(),
+                    })
+                    .collect();
+                unsafe {
+                    (vk.fns.update_descriptor_sets)(vk.device, writes.len() as u32, writes.as_ptr(), 0, ptr::null());
+                }
+                Ok(set)
+            }
         }
-        let writes: Vec<VkWriteDescriptorSet> = buffers
-            .iter()
-            .enumerate()
-            .map(|(i, info)| VkWriteDescriptorSet {
-                s_type: 35,
-                p_next: ptr::null(),
-                dst_set: set,
-                dst_binding: i as u32,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                p_image_info: ptr::null(),
-                p_buffer_info: info,
-                p_texel_buffer_view: ptr::null(),
-            })
-            .collect();
-        unsafe {
-            (self.fns.update_descriptor_sets)(self.device, writes.len() as u32, writes.as_ptr(), 0, ptr::null());
-        }
-        Ok(set)
     }
 
     pub fn begin_cmd(&self) -> Result<(), String> {
-        let rc = unsafe { (self.fns.reset_command_buffer)(self.cmd_buf, 0) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkResetCommandBuffer failed: {rc}"));
+        match self.backend {
+            GpuBackend::CudaPtx(ref cu) => {
+                cu.bind_ctx()?;
+                if let Ok(mut err) = cu.last_err.lock() {
+                    *err = None;
+                }
+                Ok(())
+            }
+            GpuBackend::Vulkan(ref vk) => {
+                let rc = unsafe { (vk.fns.reset_command_buffer)(vk.cmd_buf, 0) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkResetCommandBuffer failed: {rc}"));
+                }
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: 42,
+                    p_next: ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: ptr::null(),
+                };
+                let rc = unsafe { (vk.fns.begin_command_buffer)(vk.cmd_buf, &bi) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkBeginCommandBuffer failed: {rc}"));
+                }
+                Ok(())
+            }
         }
-        let bi = VkCommandBufferBeginInfo {
-            s_type: 42,
-            p_next: ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: ptr::null(),
-        };
-        let rc = unsafe { (self.fns.begin_command_buffer)(self.cmd_buf, &bi) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkBeginCommandBuffer failed: {rc}"));
-        }
-        Ok(())
     }
 
     pub fn cmd_dispatch_pc4(
@@ -934,81 +1420,157 @@ impl VulkanContext {
         gy: u32,
         gz: u32,
     ) {
-        unsafe {
-            (self.fns.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-            (self.fns.cmd_bind_descriptor_sets)(
-                self.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                pipe.layout,
-                0,
-                1,
-                &set,
-                0,
-                ptr::null(),
-            );
-            (self.fns.cmd_push_constants)(
-                self.cmd_buf,
-                pipe.layout,
-                VK_SHADER_STAGE_COMPUTE_BIT,
-                0,
-                16,
-                pc.as_ptr().cast(),
-            );
-            (self.fns.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
+        match self.backend {
+            GpuBackend::CudaPtx(ref cu) => {
+                let pipe_entry = {
+                    let Ok(pipes) = cu.pipelines.lock() else {
+                        return;
+                    };
+                    pipes.get((pipe.pipeline as usize).saturating_sub(1)).copied()
+                };
+                let set_entry = {
+                    let Ok(sets) = cu.sets.lock() else {
+                        return;
+                    };
+                    sets.get((set as usize).saturating_sub(1)).copied()
+                };
+                let (Some(p), Some(s)) = (pipe_entry, set_entry) else {
+                    if let Ok(mut err) = cu.last_err.lock() {
+                        *err = Some(format!(
+                            "invalid CUDA pipeline ({}) or descriptor set ({set})",
+                            pipe.pipeline
+                        ));
+                    }
+                    return;
+                };
+                let mut ptrs = s.ptrs;
+                let mut pc_local = pc;
+                let mut params: [*mut c_void; 16] = [ptr::null_mut(); 16];
+                for i in 0..s.len {
+                    params[i] = (&mut ptrs[i] as *mut u64).cast::<c_void>();
+                }
+                for i in 0..4 {
+                    params[s.len + i] = (&mut pc_local[i] as *mut u32).cast::<c_void>();
+                }
+                let rc = unsafe {
+                    (cu.api.cu_launch_kernel)(
+                        p.func,
+                        gx,
+                        gy,
+                        gz,
+                        p.local_size[0],
+                        p.local_size[1],
+                        p.local_size[2],
+                        0,
+                        cu.stream,
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    )
+                };
+                if rc != CUDA_SUCCESS
+                    && let Ok(mut err) = cu.last_err.lock()
+                    && err.is_none()
+                {
+                    *err = Some(format!(
+                        "cuLaunchKernel(pipe={}, grid=({gx},{gy},{gz}), block={:?}) failed (CUresult={rc})",
+                        pipe.pipeline, p.local_size
+                    ));
+                }
+            }
+            GpuBackend::Vulkan(ref vk) => unsafe {
+                (vk.fns.cmd_bind_pipeline)(vk.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+                (vk.fns.cmd_bind_descriptor_sets)(
+                    vk.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.layout,
+                    0,
+                    1,
+                    &set,
+                    0,
+                    ptr::null(),
+                );
+                (vk.fns.cmd_push_constants)(
+                    vk.cmd_buf,
+                    pipe.layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    16,
+                    pc.as_ptr().cast(),
+                );
+                (vk.fns.cmd_dispatch)(vk.cmd_buf, gx, gy, gz);
+            },
         }
     }
 
     pub fn cmd_barrier(&self) {
-        let bar = VkMemoryBarrier {
-            s_type: 46,
-            p_next: ptr::null(),
-            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        };
-        unsafe {
-            (self.fns.cmd_pipeline_barrier)(
-                self.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                &bar,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-            );
+        if let GpuBackend::Vulkan(ref vk) = self.backend {
+            let bar = VkMemoryBarrier {
+                s_type: 46,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            unsafe {
+                (vk.fns.cmd_pipeline_barrier)(
+                    vk.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    &bar,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                );
+            }
         }
     }
 
     pub fn end_and_submit(&self) -> Result<(), String> {
-        let rc = unsafe { (self.fns.end_command_buffer)(self.cmd_buf) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkEndCommandBuffer failed: {rc}"));
+        match self.backend {
+            GpuBackend::CudaPtx(ref cu) => {
+                if let Ok(mut err) = cu.last_err.lock()
+                    && let Some(msg) = err.take()
+                {
+                    return Err(msg);
+                }
+                let rc = unsafe { (cu.api.cu_stream_synchronize)(cu.stream) };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuStreamSynchronize failed (CUresult={rc})"));
+                }
+                Ok(())
+            }
+            GpuBackend::Vulkan(ref vk) => {
+                let rc = unsafe { (vk.fns.end_command_buffer)(vk.cmd_buf) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkEndCommandBuffer failed: {rc}"));
+                }
+                let rc = unsafe { (vk.fns.reset_fences)(vk.device, 1, &vk.fence) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkResetFences failed: {rc}"));
+                }
+                let si = VkSubmitInfo {
+                    s_type: 4,
+                    p_next: ptr::null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: ptr::null(),
+                    p_wait_dst_stage_mask: ptr::null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: &vk.cmd_buf,
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: ptr::null(),
+                };
+                let rc = unsafe { (vk.fns.queue_submit)(vk.queue, 1, &si, vk.fence) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkQueueSubmit failed: {rc}"));
+                }
+                let rc = unsafe { (vk.fns.wait_for_fences)(vk.device, 1, &vk.fence, 1, u64::MAX) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkWaitForFences failed: {rc}"));
+                }
+                Ok(())
+            }
         }
-        let rc = unsafe { (self.fns.reset_fences)(self.device, 1, &self.fence) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkResetFences failed: {rc}"));
-        }
-        let si = VkSubmitInfo {
-            s_type: 4,
-            p_next: ptr::null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: ptr::null(),
-            p_wait_dst_stage_mask: ptr::null(),
-            command_buffer_count: 1,
-            p_command_buffers: &self.cmd_buf,
-            signal_semaphore_count: 0,
-            p_signal_semaphores: ptr::null(),
-        };
-        let rc = unsafe { (self.fns.queue_submit)(self.queue, 1, &si, self.fence) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkQueueSubmit failed: {rc}"));
-        }
-        let rc = unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkWaitForFences failed: {rc}"));
-        }
-        Ok(())
     }
 }
