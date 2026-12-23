@@ -70,6 +70,7 @@ pub struct BlackwellSiliconReceipt {
     pub swiglu_arch2013_max_abs_err: f32,
     pub q2_gemv_arch2035_max_abs_err: f32,
     pub batch16_q4_arch2048_max_abs_err: f32,
+    pub coopmat_q4_arch2053_max_abs_err: f32,
 }
 
 #[cfg(target_os = "linux")]
@@ -212,6 +213,7 @@ pub mod linux_cuda {
                 swiglu_arch2013_max_abs_err: 0.0,
                 q2_gemv_arch2035_max_abs_err: 0.0,
                 batch16_q4_arch2048_max_abs_err: 0.0,
+                coopmat_q4_arch2053_max_abs_err: 0.0,
             });
         };
 
@@ -297,6 +299,20 @@ pub mod linux_cuda {
              -> Result<(), String> {
                 let contract = lookup_ptx_contract(arch_id).ok_or("missing contract")?;
                 let &(_, func) = loaded.get(&arch_id).ok_or("module not loaded")?;
+                let mut block = contract.local_size;
+                if let Some(src) = ptx_by_arch.get(&arch_id)
+                    && let Some(line) = src.lines().find(|l| l.trim_start().starts_with(".reqntid "))
+                {
+                    let nums: Vec<u32> = line
+                        .trim_start()
+                        .trim_start_matches(".reqntid ")
+                        .split(',')
+                        .filter_map(|t| t.trim().parse::<u32>().ok())
+                        .collect();
+                    if nums.len() == 3 {
+                        block = [nums[0], nums[1], nums[2]];
+                    }
+                }
                 let mut params: Vec<*mut c_void> = Vec::with_capacity(bufs.len() + 4);
                 for ptr in &mut bufs {
                     params.push((ptr as *mut CUdeviceptr).cast::<c_void>());
@@ -311,9 +327,9 @@ pub mod linux_cuda {
                             grid[0],
                             grid[1],
                             grid[2],
-                            contract.local_size[0],
-                            contract.local_size[1],
-                            contract.local_size[2],
+                            block[0],
+                            block[1],
+                            block[2],
                             0,
                             std::ptr::null_mut(),
                             params.as_mut_ptr(),
@@ -426,28 +442,53 @@ pub mod linux_cuda {
                 [n as u32, k as u32, (batch as u32) << 1, 0],
             )?;
             download(d_yb, bytemuck_slice_mut(&mut yb))?;
+            // Test 4: Blackwell Tensor-Core Q4->BF16 Batch16 GEMM (arch 2053, mma.sync.aligned.m16n8k16)
+            let mut yc = vec![0.0_f32; batch * n];
+            let d_yc = alloc_upload(bytemuck_slice(&yc))?;
+            launch(
+                2053,
+                [1, (n as u32).div_ceil(16), (batch as u32).div_ceil(16)],
+                vec![d_xb, d_wq4, d_s, d_b, d_yc],
+                [n as u32, k as u32, (batch as u32) << 1, 0],
+            )?;
+            download(d_yc, bytemuck_slice_mut(&mut yc))?;
             unsafe {
+                let _ = (api.cuMemFree_v2)(d_yc);
                 let _ = (api.cuMemFree_v2)(d_xb);
                 let _ = (api.cuMemFree_v2)(d_wq4);
                 let _ = (api.cuMemFree_v2)(d_yb);
                 let _ = (api.cuMemFree_v2)(d_s);
                 let _ = (api.cuMemFree_v2)(d_b);
             }
+            let bf16_rn = |v: f32| -> f32 {
+                let bits = v.to_bits();
+                let lsb = (bits >> 16) & 1;
+                let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+                f32::from_bits(rounded)
+            };
             let mut b16_err = 0.0_f32;
+            let mut tc_err = 0.0_f32;
             for t in 0..batch {
                 for r in 0..n {
                     let mut exp = 0.0_f32;
+                    let mut exp_bf16 = 0.0_f32;
                     for c in 0..k {
                         let nib = (w_q4[r * k_u32_q4 + c / 8] >> ((c % 8) * 4)) & 15;
                         let sc = bf16_trunc(s_f32[r * k_groups + c / 64]);
                         let bi = bf16_trunc(b_f32[r * k_groups + c / 64]);
-                        exp += xb[t * k + c] * ((nib as f32) * sc + bi);
+                        let wv = (nib as f32) * sc + bi;
+                        exp += xb[t * k + c] * wv;
+                        exp_bf16 += bf16_rn(xb[t * k + c]) * bf16_rn(wv);
                     }
                     b16_err = b16_err.max((yb[t * n + r] - exp).abs());
+                    tc_err = tc_err.max((yc[t * n + r] - exp_bf16).abs());
                 }
             }
             if b16_err > 1e-4 {
                 return Err(format!("Blackwell arch 2048 Batch16 Q4 GEMM max_abs_err={b16_err} > 1e-4"));
+            }
+            if tc_err > 1e-3 {
+                return Err(format!("Blackwell arch 2053 Tensor-Core Q4->BF16 GEMM max_abs_err={tc_err} > 1e-3"));
             }
 
             for (_, (m, _)) in loaded {
@@ -464,6 +505,7 @@ pub mod linux_cuda {
                 swiglu_arch2013_max_abs_err: swiglu_err,
                 q2_gemv_arch2035_max_abs_err: q2_err,
                 batch16_q4_arch2048_max_abs_err: b16_err,
+                coopmat_q4_arch2053_max_abs_err: tc_err,
             })
         })();
 
@@ -505,6 +547,7 @@ pub mod linux_cuda {
             swiglu_arch2013_max_abs_err: 0.0,
             q2_gemv_arch2035_max_abs_err: 0.0,
             batch16_q4_arch2048_max_abs_err: 0.0,
+            coopmat_q4_arch2053_max_abs_err: 0.0,
         })
     }
 }

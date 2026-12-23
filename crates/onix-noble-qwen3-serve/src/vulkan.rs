@@ -478,6 +478,65 @@ const CU_STREAM_NON_BLOCKING: c_uint = 1;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
+#[repr(C)]
+struct CudaKernelNodeParams {
+    func: *mut c_void,
+    grid_dim_x: c_uint,
+    grid_dim_y: c_uint,
+    grid_dim_z: c_uint,
+    block_dim_x: c_uint,
+    block_dim_y: c_uint,
+    block_dim_z: c_uint,
+    shared_mem_bytes: c_uint,
+    kernel_params: *mut *mut c_void,
+    extra: *mut *mut c_void,
+}
+
+struct CudaGraphApi {
+    cu_graph_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int,
+    cu_graph_add_kernel_node: unsafe extern "C" fn(
+        *mut *mut c_void,
+        *mut c_void,
+        *const *mut c_void,
+        usize,
+        *const CudaKernelNodeParams,
+    ) -> c_int,
+    cu_graph_instantiate_with_flags:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> c_int,
+    cu_graph_exec_kernel_node_set_params:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const CudaKernelNodeParams) -> c_int,
+    cu_graph_launch: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    cu_graph_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+    cu_graph_exec_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+#[derive(Clone, Copy)]
+struct CudaRecordedDispatch {
+    pipe_id: u64,
+    set_id: u64,
+    func: *mut c_void,
+    grid: [u32; 3],
+    block: [u32; 3],
+    ptrs: [u64; 12],
+    n_ptrs: usize,
+    pc: [u32; 4],
+}
+
+struct CudaGraphNodeMeta {
+    pipe_id: u64,
+    set_id: u64,
+    grid: [u32; 3],
+    node: *mut c_void,
+    last_pc: [u32; 4],
+}
+
+struct CudaCachedGraph {
+    struct_hash: u64,
+    graph: *mut c_void,
+    exec: *mut c_void,
+    nodes: Vec<CudaGraphNodeMeta>,
+}
+
 struct CudaDriverApi {
     _lib: *mut c_void,
     cu_init: unsafe extern "C" fn(c_uint) -> c_int,
@@ -509,6 +568,7 @@ struct CudaDriverApi {
         *mut *mut c_void,
     ) -> c_int,
     cu_stream_synchronize: unsafe extern "C" fn(*mut c_void) -> c_int,
+    graph: Option<CudaGraphApi>,
 }
 
 #[derive(Clone, Copy)]
@@ -529,9 +589,12 @@ struct CudaPtxState {
     device: c_int,
     ctx: *mut c_void,
     stream: *mut c_void,
+    use_cuda_graph: bool,
     ptx_by_entry: HashMap<String, (String, [u32; 3])>,
     pipelines: Mutex<Vec<CudaPipelineEntry>>,
     sets: Mutex<Vec<CudaDescriptorSet>>,
+    recorded: Mutex<Vec<CudaRecordedDispatch>>,
+    graph_cache: Mutex<Vec<CudaCachedGraph>>,
     last_err: Mutex<Option<String>>,
 }
 
@@ -566,6 +629,27 @@ impl CudaPtxState {
                 >(prefetch_sym)
             })
         };
+        let graph = unsafe {
+            let load_graph = || -> Result<CudaGraphApi, String> {
+                Ok(CudaGraphApi {
+                    cu_graph_create: load_sym(lib, b"cuGraphCreate\0")?,
+                    cu_graph_add_kernel_node: load_sym(lib, b"cuGraphAddKernelNode\0")?,
+                    cu_graph_instantiate_with_flags: load_sym(
+                        lib,
+                        b"cuGraphInstantiateWithFlags\0",
+                    )?,
+                    cu_graph_exec_kernel_node_set_params: load_sym(
+                        lib,
+                        b"cuGraphExecKernelNodeSetParams\0",
+                    )?,
+                    cu_graph_launch: load_sym(lib, b"cuGraphLaunch\0")?,
+                    cu_graph_destroy: load_sym(lib, b"cuGraphDestroy\0")?,
+                    cu_graph_exec_destroy: load_sym(lib, b"cuGraphExecDestroy\0")?,
+                })
+            };
+            load_graph().ok()
+        };
+        let use_cuda_graph = graph.is_some() && std::env::var("NOBLE_CUDA_GRAPH").as_deref() != Ok("0");
         let api = unsafe {
             CudaDriverApi {
                 _lib: lib,
@@ -586,6 +670,7 @@ impl CudaPtxState {
                 cu_module_get_function: load_sym(lib, b"cuModuleGetFunction\0")?,
                 cu_launch_kernel: load_sym(lib, b"cuLaunchKernel\0")?,
                 cu_stream_synchronize: load_sym(lib, b"cuStreamSynchronize\0")?,
+                graph,
             }
         };
 
@@ -651,9 +736,12 @@ impl CudaPtxState {
                 device,
                 ctx,
                 stream,
+                use_cuda_graph,
                 ptx_by_entry,
                 pipelines: Mutex::new(Vec::new()),
                 sets: Mutex::new(Vec::new()),
+                recorded: Mutex::new(Vec::with_capacity(2048)),
+                graph_cache: Mutex::new(Vec::with_capacity(8)),
                 last_err: Mutex::new(None),
             },
             device_name,
@@ -665,6 +753,200 @@ impl CudaPtxState {
         if rc != CUDA_SUCCESS {
             return Err(format!("cuCtxSetCurrent failed (CUresult={rc})"));
         }
+        Ok(())
+    }
+
+    fn launch_one_direct(&self, rec: &CudaRecordedDispatch) -> Result<(), String> {
+        let mut ptrs = rec.ptrs;
+        let mut pc_local = rec.pc;
+        let mut params: [*mut c_void; 16] = [ptr::null_mut(); 16];
+        for i in 0..rec.n_ptrs {
+            params[i] = (&mut ptrs[i] as *mut u64).cast::<c_void>();
+        }
+        for i in 0..4 {
+            params[rec.n_ptrs + i] = (&mut pc_local[i] as *mut u32).cast::<c_void>();
+        }
+        let rc = unsafe {
+            (self.api.cu_launch_kernel)(
+                rec.func,
+                rec.grid[0],
+                rec.grid[1],
+                rec.grid[2],
+                rec.block[0],
+                rec.block[1],
+                rec.block[2],
+                0,
+                self.stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(format!(
+                "cuLaunchKernel(pipe={}, grid={:?}, block={:?}) failed (CUresult={rc})",
+                rec.pipe_id, rec.grid, rec.block
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit_recorded_graph(&self, recorded: &[CudaRecordedDispatch]) -> Result<(), String> {
+        const MAX_CACHED_GRAPHS: usize = 8;
+        let Some(ref gapi) = self.api.graph else {
+            for rec in recorded {
+                self.launch_one_direct(rec)?;
+            }
+            return Ok(());
+        };
+        if recorded.len() < 8 {
+            for rec in recorded {
+                self.launch_one_direct(rec)?;
+            }
+            return Ok(());
+        }
+        // FNV-1a structural fingerprint over (pipe_id, set_id, grid)
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for rec in recorded {
+            for v in [
+                rec.pipe_id,
+                rec.set_id,
+                u64::from(rec.grid[0]),
+                u64::from(rec.grid[1]),
+                u64::from(rec.grid[2]),
+            ] {
+                h ^= v;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut cache = self.graph_cache.lock().map_err(|_| "cuda graph cache lock")?;
+        if let Some(pos) = cache.iter().position(|entry| {
+            entry.struct_hash == h
+                && entry.nodes.len() == recorded.len()
+                && entry.nodes.iter().zip(recorded.iter()).all(|(n, r)| {
+                    n.pipe_id == r.pipe_id && n.set_id == r.set_id && n.grid == r.grid
+                })
+        }) {
+            let entry = &mut cache[pos];
+            for (node_meta, rec) in entry.nodes.iter_mut().zip(recorded.iter()) {
+                if node_meta.last_pc == rec.pc {
+                    continue;
+                }
+                let mut ptrs = rec.ptrs;
+                let mut pc_local = rec.pc;
+                let mut params: [*mut c_void; 16] = [ptr::null_mut(); 16];
+                for i in 0..rec.n_ptrs {
+                    params[i] = (&mut ptrs[i] as *mut u64).cast::<c_void>();
+                }
+                for i in 0..4 {
+                    params[rec.n_ptrs + i] = (&mut pc_local[i] as *mut u32).cast::<c_void>();
+                }
+                let kparams = CudaKernelNodeParams {
+                    func: rec.func,
+                    grid_dim_x: rec.grid[0],
+                    grid_dim_y: rec.grid[1],
+                    grid_dim_z: rec.grid[2],
+                    block_dim_x: rec.block[0],
+                    block_dim_y: rec.block[1],
+                    block_dim_z: rec.block[2],
+                    shared_mem_bytes: 0,
+                    kernel_params: params.as_mut_ptr(),
+                    extra: ptr::null_mut(),
+                };
+                let rc = unsafe {
+                    (gapi.cu_graph_exec_kernel_node_set_params)(
+                        entry.exec,
+                        node_meta.node,
+                        &kparams,
+                    )
+                };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuGraphExecKernelNodeSetParams failed (CUresult={rc})"));
+                }
+                node_meta.last_pc = rec.pc;
+            }
+            let rc = unsafe { (gapi.cu_graph_launch)(entry.exec, self.stream) };
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuGraphLaunch(cached) failed (CUresult={rc})"));
+            }
+            return Ok(());
+        }
+
+        // Cache miss: build & instantiate linear CUDA Graph once for this dispatch shape.
+        let mut graph: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (gapi.cu_graph_create)(&mut graph, 0) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuGraphCreate failed (CUresult={rc})"));
+        }
+        let mut nodes = Vec::with_capacity(recorded.len());
+        let mut prev_node: *mut c_void = ptr::null_mut();
+        for rec in recorded {
+            let mut ptrs = rec.ptrs;
+            let mut pc_local = rec.pc;
+            let mut params: [*mut c_void; 16] = [ptr::null_mut(); 16];
+            for i in 0..rec.n_ptrs {
+                params[i] = (&mut ptrs[i] as *mut u64).cast::<c_void>();
+            }
+            for i in 0..4 {
+                params[rec.n_ptrs + i] = (&mut pc_local[i] as *mut u32).cast::<c_void>();
+            }
+            let kparams = CudaKernelNodeParams {
+                func: rec.func,
+                grid_dim_x: rec.grid[0],
+                grid_dim_y: rec.grid[1],
+                grid_dim_z: rec.grid[2],
+                block_dim_x: rec.block[0],
+                block_dim_y: rec.block[1],
+                block_dim_z: rec.block[2],
+                shared_mem_bytes: 0,
+                kernel_params: params.as_mut_ptr(),
+                extra: ptr::null_mut(),
+            };
+            let mut node: *mut c_void = ptr::null_mut();
+            let dep_ptr = if prev_node.is_null() {
+                ptr::null()
+            } else {
+                &prev_node as *const *mut c_void
+            };
+            let n_deps = usize::from(!prev_node.is_null());
+            let rc = unsafe {
+                (gapi.cu_graph_add_kernel_node)(&mut node, graph, dep_ptr, n_deps, &kparams)
+            };
+            if rc != CUDA_SUCCESS {
+                let _ = unsafe { (gapi.cu_graph_destroy)(graph) };
+                return Err(format!("cuGraphAddKernelNode failed (CUresult={rc})"));
+            }
+            nodes.push(CudaGraphNodeMeta {
+                pipe_id: rec.pipe_id,
+                set_id: rec.set_id,
+                grid: rec.grid,
+                node,
+                last_pc: rec.pc,
+            });
+            prev_node = node;
+        }
+        let mut exec: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (gapi.cu_graph_instantiate_with_flags)(&mut exec, graph, 0) };
+        if rc != CUDA_SUCCESS {
+            let _ = unsafe { (gapi.cu_graph_destroy)(graph) };
+            return Err(format!("cuGraphInstantiateWithFlags failed (CUresult={rc})"));
+        }
+        let rc = unsafe { (gapi.cu_graph_launch)(exec, self.stream) };
+        if rc != CUDA_SUCCESS {
+            let _ = unsafe { (gapi.cu_graph_exec_destroy)(exec) };
+            let _ = unsafe { (gapi.cu_graph_destroy)(graph) };
+            return Err(format!("cuGraphLaunch(new) failed (CUresult={rc})"));
+        }
+        if cache.len() >= MAX_CACHED_GRAPHS {
+            let evicted = cache.remove(0);
+            let _ = unsafe { (gapi.cu_graph_exec_destroy)(evicted.exec) };
+            let _ = unsafe { (gapi.cu_graph_destroy)(evicted.graph) };
+        }
+        cache.push(CudaCachedGraph {
+            struct_hash: h,
+            graph,
+            exec,
+            nodes,
+        });
         Ok(())
     }
 }
@@ -695,7 +977,7 @@ impl VulkanContext {
                 Ok(Self {
                     backend: GpuBackend::CudaPtx(Box::new(cu)),
                     device_name,
-                    coopmat_enabled: false,
+                    coopmat_enabled: true,
                 })
             }
             GpuBackendKind::Auto => match Self::new_vulkan() {
@@ -706,7 +988,7 @@ impl VulkanContext {
                             Ok((cu, device_name)) => Ok(Self {
                                 backend: GpuBackend::CudaPtx(Box::new(cu)),
                                 device_name,
-                                coopmat_enabled: false,
+                                coopmat_enabled: true,
                             }),
                             Err(cu_err) => Err(format!(
                                 "auto backend failed: Vulkan=({vk_err}); CUDA-PTX=({cu_err})"
@@ -1389,6 +1671,9 @@ impl VulkanContext {
                 if let Ok(mut err) = cu.last_err.lock() {
                     *err = None;
                 }
+                if let Ok(mut rec) = cu.recorded.lock() {
+                    rec.clear();
+                }
                 Ok(())
             }
             GpuBackend::Vulkan(ref vk) => {
@@ -1443,38 +1728,27 @@ impl VulkanContext {
                     }
                     return;
                 };
-                let mut ptrs = s.ptrs;
-                let mut pc_local = pc;
-                let mut params: [*mut c_void; 16] = [ptr::null_mut(); 16];
-                for i in 0..s.len {
-                    params[i] = (&mut ptrs[i] as *mut u64).cast::<c_void>();
-                }
-                for i in 0..4 {
-                    params[s.len + i] = (&mut pc_local[i] as *mut u32).cast::<c_void>();
-                }
-                let rc = unsafe {
-                    (cu.api.cu_launch_kernel)(
-                        p.func,
-                        gx,
-                        gy,
-                        gz,
-                        p.local_size[0],
-                        p.local_size[1],
-                        p.local_size[2],
-                        0,
-                        cu.stream,
-                        params.as_mut_ptr(),
-                        ptr::null_mut(),
-                    )
+                let rec = CudaRecordedDispatch {
+                    pipe_id: pipe.pipeline,
+                    set_id: set,
+                    func: p.func,
+                    grid: [gx, gy, gz],
+                    block: p.local_size,
+                    ptrs: s.ptrs,
+                    n_ptrs: s.len,
+                    pc,
                 };
-                if rc != CUDA_SUCCESS
+                if cu.use_cuda_graph {
+                    if let Ok(mut list) = cu.recorded.lock() {
+                        list.push(rec);
+                    }
+                    return;
+                }
+                if let Err(msg) = cu.launch_one_direct(&rec)
                     && let Ok(mut err) = cu.last_err.lock()
                     && err.is_none()
                 {
-                    *err = Some(format!(
-                        "cuLaunchKernel(pipe={}, grid=({gx},{gy},{gz}), block={:?}) failed (CUresult={rc})",
-                        pipe.pipeline, p.local_size
-                    ));
+                    *err = Some(msg);
                 }
             }
             GpuBackend::Vulkan(ref vk) => unsafe {
@@ -1534,6 +1808,15 @@ impl VulkanContext {
                     && let Some(msg) = err.take()
                 {
                     return Err(msg);
+                }
+                if cu.use_cuda_graph {
+                    let recorded = cu
+                        .recorded
+                        .lock()
+                        .map_err(|_| "cuda recorded lock".to_string())?;
+                    if !recorded.is_empty() {
+                        cu.submit_recorded_graph(&recorded)?;
+                    }
                 }
                 let rc = unsafe { (cu.api.cu_stream_synchronize)(cu.stream) };
                 if rc != CUDA_SUCCESS {

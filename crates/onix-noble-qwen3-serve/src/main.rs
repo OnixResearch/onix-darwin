@@ -196,6 +196,129 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ),
             }
         }
+        ("POST", "/v1/noble/kv/prefill-export") => {
+            // Wave 13 Live Cross-Silicon Disaggregated MLA Prefill-Export:
+            // Runs REAL prefill on this host, snapshots ALL 27 absorbed MLA latent KV layers,
+            // compresses 35.07x (q8) or 8.89x (lossless fp32), and BLAKE3-seals the wire payload!
+            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let quant = req_json["quant"].as_str().unwrap_or("q8");
+            let formatted = if let Some(msgs) = req_json["messages"].as_array() {
+                let mut pairs = Vec::with_capacity(msgs.len());
+                for m in msgs {
+                    let role = m["role"].as_str().unwrap_or("user").to_string();
+                    let content = m["content"].as_str().unwrap_or("").to_string();
+                    pairs.push((role, content));
+                }
+                state.tokenizer.format_chat(&pairs, true)
+            } else if let Some(prompt) = req_json["prompt"].as_str() {
+                state
+                    .tokenizer
+                    .format_chat(&[("user".to_string(), prompt.to_string())], true)
+            } else {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing prompt or messages"}"#,
+                );
+                return;
+            };
+            let prompt_ids = state.tokenizer.encode(&formatted);
+            let eng = state.engine.lock().expect("engine lock");
+            match eng.prefill_export_mla_latent(&prompt_ids, quant) {
+                Ok(mut resp) => {
+                    resp["model"] = json!(state.model_id);
+                    write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+                }
+                Err(e) => write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &json!({"error": e}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/v1/noble/kv/import-and-decode") => {
+            // Wave 13 Live Cross-Silicon Disaggregated MLA Import-and-Decode:
+            // Verifies BLAKE3 seal fail-closed (403 on tamper), restores ALL 27 absorbed MLA layers
+            // directly into live GPU KV memory, and decodes from pos = prompt_len with ZERO re-prefill!
+            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let num_layers = req_json["num_layers"].as_u64().unwrap_or(0) as usize;
+            let prompt_len = req_json["prompt_len"].as_u64().unwrap_or(0) as usize;
+            let first_token = req_json["first_token"].as_u64().unwrap_or(0) as u32;
+            let quant = req_json["quant"].as_str().unwrap_or("q8");
+            let expected_seal = req_json["seal_blake3"].as_str().unwrap_or("");
+            let max_tokens = req_json["max_tokens"].as_u64().unwrap_or(48).clamp(1, 512) as usize;
+            let Some(hex_str) = req_json["payload_hex"].as_str() else {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing payload_hex"}"#,
+                );
+                return;
+            };
+            let wire = match decode_hex(hex_str) {
+                Ok(b) => b,
+                Err(e) => {
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &json!({"error": e}).to_string(),
+                    );
+                    return;
+                }
+            };
+            let eng = state.engine.lock().expect("engine lock");
+            match eng.import_mla_latent_and_decode(
+                num_layers,
+                prompt_len,
+                first_token,
+                quant,
+                &wire,
+                expected_seal,
+                max_tokens,
+                &state.stop_token_ids,
+            ) {
+                Ok((gen_ids, import_ms, decode_tok_s)) => {
+                    let text = state.tokenizer.decode(&gen_ids);
+                    let resp = json!({
+                        "schema": "noble-mla-disagg-live-decode/v2",
+                        "model": state.model_id,
+                        "decode_device": eng.vk.device_name,
+                        "decode_backend": eng.vk.backend_name(),
+                        "imported_layers": num_layers,
+                        "prompt_len": prompt_len,
+                        "zero_reprefill": true,
+                        "quant": quant,
+                        "verified_seal_blake3": expected_seal,
+                        "import_ms": (import_ms * 100.0).round() / 100.0,
+                        "decode_tok_s": (decode_tok_s * 100.0).round() / 100.0,
+                        "completion_tokens": gen_ids.len(),
+                        "token_ids": gen_ids,
+                        "text": text,
+                    });
+                    write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+                }
+                Err(e) if e.starts_with("FORBIDDEN:") => {
+                    write_http(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        &json!({"imported": false, "fail_closed": true, "error": e}).to_string(),
+                    );
+                }
+                Err(e) => {
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &json!({"error": e}).to_string(),
+                    );
+                }
+            }
+        }
         ("POST", "/v1/noble/kv/export-latent") => {
             // Disaggregated MLA Latent-KV wire encoder (576 floats/tok -> 2,304 B FP32 [8.89x]
             // or 576 B Q4-compressed [35.56x smaller than unabsorbed 20,480 B/tok]!).
@@ -479,31 +602,62 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let mut cur_tok = first_tok;
                 let mut pos = prompt_len;
                 let t_dec = Instant::now();
-                for step in 0..max_tokens {
-                    if state.stop_token_ids.contains(&cur_tok) {
-                        break;
-                    }
-                    gids.push(cur_tok);
-                    if stream_mode {
-                        let piece = state.tokenizer.decode_token(cur_tok);
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": unix_secs(),
-                            "model": state.model_id,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": Value::Null}]
-                        });
-                        let frame = format!("data: {chunk}\n\n");
-                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                let burst_n = if stream_mode { 1 } else { eng.configured_burst_n() };
+                if burst_n <= 1 {
+                    for step in 0..max_tokens {
+                        if state.stop_token_ids.contains(&cur_tok) {
                             break;
                         }
+                        gids.push(cur_tok);
+                        if stream_mode {
+                            let piece = state.tokenizer.decode_token(cur_tok);
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": unix_secs(),
+                                "model": state.model_id,
+                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": Value::Null}]
+                            });
+                            let frame = format!("data: {chunk}\n\n");
+                            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                                break;
+                            }
+                        }
+                        if step + 1 >= max_tokens || pos >= eng.max_seq {
+                            break;
+                        }
+                        match eng.decode_step(cur_tok, pos) {
+                            Ok(next) => { cur_tok = next; pos += 1; }
+                            Err(_) => break,
+                        }
                     }
-                    if step + 1 >= max_tokens || pos >= eng.max_seq {
-                        break;
-                    }
-                    match eng.decode_step(cur_tok, pos) {
-                        Ok(next) => { cur_tok = next; pos += 1; }
-                        Err(_) => break,
+                } else if !state.stop_token_ids.contains(&cur_tok) && max_tokens > 0 {
+                    gids.push(cur_tok);
+                    while gids.len() < max_tokens && pos < eng.max_seq {
+                        let rem = (max_tokens - gids.len()).min(eng.max_seq - pos);
+                        let step_n = burst_n.min(rem);
+                        match eng.decode_burst_n(cur_tok, pos, step_n) {
+                            Ok(produced) => {
+                                let mut stopped = false;
+                                for tok in produced {
+                                    if state.stop_token_ids.contains(&tok) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                    gids.push(tok);
+                                    cur_tok = tok;
+                                    pos += 1;
+                                    if gids.len() >= max_tokens || pos >= eng.max_seq {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                                if stopped {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }
                 let dec_s = t_dec.elapsed().as_secs_f64();
@@ -884,26 +1038,93 @@ fn main() -> Result<(), String> {
             return Ok(());
         }
 
+        let burst_n = engine.configured_burst_n();
+        let verify_burst = verify_spec_parity || std::env::var("NOBLE_VERIFY_BURST_PARITY").as_deref() == Ok("1");
+        let (ref_ids_opt, ref_tps) = if verify_burst && burst_n > 1 {
+            let mut rids = Vec::new();
+            let mut rtok = engine.prefill_and_sample(&ids)?;
+            let t_ref = Instant::now();
+            for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
+                if stop_token_ids.contains(&rtok) { break; }
+                rids.push(rtok);
+                if step + 1 >= max_gen_once || pos >= max_seq { break; }
+                rtok = engine.decode_step(rtok, pos)?;
+            }
+            let rs = t_ref.elapsed().as_secs_f64();
+            let rtps = if rs > 0.0 && rids.len() > 1 { ((rids.len() - 1) as f64) / rs } else { 0.0 };
+            (Some(rids), rtps)
+        } else {
+            (None, 0.0)
+        };
+
         let t0 = Instant::now();
         let mut tok = engine.prefill_and_sample(&ids)?;
         let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
         let mut gen_ids = Vec::new();
-        for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
-            if stop_token_ids.contains(&tok) { break; }
+        if burst_n <= 1 {
+            for (step, pos) in (0..max_gen_once).zip(ids.len()..) {
+                if stop_token_ids.contains(&tok) { break; }
+                gen_ids.push(tok);
+                if step + 1 >= max_gen_once || pos >= max_seq { break; }
+                tok = engine.decode_step(tok, pos)?;
+            }
+        } else if !stop_token_ids.contains(&tok) && max_gen_once > 0 {
             gen_ids.push(tok);
-            if step + 1 >= max_gen_once || pos >= max_seq { break; }
-            tok = engine.decode_step(tok, pos)?;
+            let mut pos = ids.len();
+            while gen_ids.len() < max_gen_once && pos < max_seq {
+                let rem = (max_gen_once - gen_ids.len()).min(max_seq - pos);
+                let step_n = burst_n.min(rem);
+                let produced = engine.decode_burst_n(tok, pos, step_n)?;
+                let mut stopped = false;
+                for nxt in produced {
+                    if stop_token_ids.contains(&nxt) {
+                        stopped = true;
+                        break;
+                    }
+                    gen_ids.push(nxt);
+                    tok = nxt;
+                    pos += 1;
+                    if gen_ids.len() >= max_gen_once || pos >= max_seq {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
         }
         let dec_s = t_dec.elapsed().as_secs_f64();
         let tps = if dec_s > 0.0 && gen_ids.len() > 1 { ((gen_ids.len() - 1) as f64) / dec_s } else { 0.0 };
+        if let Some(ref rids) = ref_ids_opt {
+            if *rids != gen_ids {
+                return Err(format!(
+                    "FAIL-CLOSED BURST PARITY MISMATCH (burst_n={burst_n}): ref_len={} burst_len={} ref={:?} burst={:?}",
+                    rids.len(),
+                    gen_ids.len(),
+                    &rids[..rids.len().min(12)],
+                    &gen_ids[..gen_ids.len().min(12)],
+                ));
+            }
+            println!(
+                "NOBLE_BURST_PARITY: model={} burst_n={} burst1={:.2} tok/s burstN={:.2} tok/s speedup={:.3}x parity_burst=true gen={}t",
+                model_id,
+                burst_n,
+                ref_tps,
+                tps,
+                if ref_tps > 0.0 { tps / ref_tps } else { 1.0 },
+                gen_ids.len(),
+            );
+        }
         println!(
-            "NOBLE_GENERIC_ONCE: model={} ({}L/H={}/moe={}/kv_q4={}) prompt={}t ({:.1}ms) gen={}t ({:.2} tok/s) dispatches={}\nREPLY: {}",
+            "NOBLE_GENERIC_ONCE: model={} ({}L/H={}/moe={}/kv_q4={}/burst={}) prompt={}t ({:.1}ms) gen={}t ({:.2} tok/s) dispatches={}\nREPLY: {}",
             model_id,
             model_config.num_hidden_layers,
             model_config.hidden_size,
             model_config.is_moe,
             kv_quant_q4,
+            burst_n,
             ids.len(),
             pf_ms,
             gen_ids.len(),

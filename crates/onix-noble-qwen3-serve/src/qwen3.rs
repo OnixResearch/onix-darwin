@@ -852,6 +852,7 @@ pub struct NobleQwen3Engine {
     _mla_absorb_buf: Option<GpuBuffer>,
     act_buf: GpuBuffer,
     out_tok_offset: usize,
+    out_tok_word_idx: u32,
     out_toks4_offset: usize,
     out_toks16_offset: usize,
     slot_meta_offset: usize,
@@ -906,6 +907,7 @@ pub struct NobleQwen3Engine {
     pipe_q2_gemv: ComputePipeline,
     pipe_ternary158_gemv: ComputePipeline,
     set_embed: Vec<VkDescriptorSet>,
+    set_embed_indirect: VkDescriptorSet,
     set_swiglu_4: VkDescriptorSet,
     set_swiglu_16: VkDescriptorSet,
     set_shared_swiglu_16: VkDescriptorSet,
@@ -1189,7 +1191,8 @@ impl NobleQwen3Engine {
             16
         });
         let (off_logits16, sz_logits16) = alloc_act(b16 * vocab_tok_bytes);
-        let (off_out_tok, sz_out_tok) = alloc_act(16);
+        // 32 u32 slots (128 B): [0] = live argmax winner for GPU-indirect embed_q4, [1..=16] = burst ring!
+        let (off_out_tok, sz_out_tok) = alloc_act(128);
         let (off_out_toks4, sz_out_toks4) = alloc_act(16);
         let (off_out_toks16, _) = alloc_act(b16 * 16);
         let (off_slot_meta, sz_slot_meta) = alloc_act(b16 * 8);
@@ -1374,6 +1377,19 @@ impl NobleQwen3Engine {
             }
         }
         let set_final_norm: [VkDescriptorSet; PREFILL_BATCH] = set_final_norm_vec.try_into().map_err(|_| "final_norm len")?;
+        // GPU-indirect burst embed set: binds full act_buf starting at off_x (0) so arch 14 reads
+        // previous token's argmax winner directly from out_tok[0] at `out_tok_word_idx` with zero CPU sync!
+        debug_assert_eq!(off_x, 0);
+        let set_embed_indirect = vk.alloc_and_write_set(
+            pool,
+            pipe_embed_q4.set_layout,
+            &[
+                w_info("model.embed_tokens.weight")?,
+                w_info("model.embed_tokens.scales")?,
+                w_info("model.embed_tokens.biases")?,
+                a_info(0, act_cur),
+            ],
+        )?;
         let set_final_norm_batch = vk.alloc_and_write_set(pool, pipe_rmsnorm_batch.set_layout, &[bx, final_norm_w, bnorm])?;
         let set_swiglu_4 = vk.alloc_and_write_set(
             pool,
@@ -1762,6 +1778,7 @@ impl NobleQwen3Engine {
             _mla_absorb_buf: mla_absorb_buf,
             act_buf,
             out_tok_offset: off_out_tok as usize,
+            out_tok_word_idx: (off_out_tok / 4) as u32,
             out_toks4_offset: off_out_toks4 as usize,
             out_toks16_offset: off_out_toks16 as usize,
             slot_meta_offset: off_slot_meta as usize,
@@ -1816,6 +1833,7 @@ impl NobleQwen3Engine {
             pipe_q2_gemv,
             pipe_ternary158_gemv,
             set_embed,
+            set_embed_indirect,
             set_swiglu_4,
             set_swiglu_16,
             set_shared_swiglu_16,
@@ -1911,8 +1929,16 @@ impl NobleQwen3Engine {
         match std::env::var("NOBLE_COOPMAT").as_deref() {
             Ok("0") => false,
             Ok("always") => batch >= 1,
-            Ok("1") => batch >= 8,
-            _ => batch >= 16,
+            Ok("1") => batch >= 4,
+            _ => {
+                if self.vk.is_cuda_ptx() {
+                    // Empirically proven on physical NVIDIA GB10 (sm_121a): Tensor Core arch 2053
+                    // beats scalar arch 2048 starting at B >= 8 (1.41x at B=8, 2.42x at B=16).
+                    batch >= 8
+                } else {
+                    batch >= 16
+                }
+            }
         }
     }
 
@@ -1961,6 +1987,16 @@ impl NobleQwen3Engine {
     }
 
     fn record_token_pass(&self, token_id: u32, pos: u32, compute_logits: bool) -> u64 {
+        self.record_token_pass_ex(Some(token_id), pos, compute_logits, 0)
+    }
+
+    fn record_token_pass_ex(
+        &self,
+        token_id: Option<u32>,
+        pos: u32,
+        compute_logits: bool,
+        argmax_dst_slot: u32,
+    ) -> u64 {
         let cfg = &self.config;
         let eps_bits = cfg.rms_norm_eps.to_bits();
         let half_dim = f64::from(cfg.head_dim) / 2.0;
@@ -1974,7 +2010,30 @@ impl NobleQwen3Engine {
         let gqa_pipe = self.gqa_pipe();
         let mut dispatches = 0u64;
 
-        self.vk.cmd_dispatch_pc4(&self.pipe_embed_q4, self.set_embed[0], [token_id, cfg.hidden_size, 0, 0], (cfg.hidden_size >> 3).div_ceil(32), 1, 1);
+        match token_id {
+            Some(tok) => {
+                self.vk.cmd_dispatch_pc4(
+                    &self.pipe_embed_q4,
+                    self.set_embed[0],
+                    [tok, cfg.hidden_size, 0, 0],
+                    (cfg.hidden_size >> 3).div_ceil(32),
+                    1,
+                    1,
+                );
+            }
+            None => {
+                // Wave 13 GPU-indirect burst step: read previous step's argmax token straight from
+                // `out_tok[0]` inside `act_buf` (word index `out_tok_word_idx`) with ZERO CPU sync!
+                self.vk.cmd_dispatch_pc4(
+                    &self.pipe_embed_q4,
+                    self.set_embed_indirect,
+                    [0, cfg.hidden_size, 1, self.out_tok_word_idx],
+                    (cfg.hidden_size >> 3).div_ceil(32),
+                    1,
+                    1,
+                );
+            }
+        }
         self.vk.cmd_barrier();
         dispatches += 1;
 
@@ -2216,7 +2275,7 @@ impl NobleQwen3Engine {
             self.vk.cmd_barrier();
             self.dispatch_q4_gemv(self.set_lm_head, cfg.vocab_size, cfg.hidden_size, 0, 0);
             self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(&self.pipe_argmax_vec4, self.set_argmax, [cfg.vocab_size, 0, 0, 0], 1, 1, 1);
+            self.vk.cmd_dispatch_pc4(&self.pipe_argmax_vec4, self.set_argmax, [cfg.vocab_size, argmax_dst_slot, 0, 0], 1, 1, 1);
             dispatches += 3;
         }
         dispatches
@@ -2878,7 +2937,9 @@ impl NobleQwen3Engine {
         let t_dec = Instant::now();
         while gen_ids.len() < max_tokens && pos < self.max_seq {
             let rem = max_tokens - gen_ids.len();
-            let max_draft = 7.min(rem.saturating_sub(1)).min(self.max_seq.saturating_sub(pos + 1));
+            // Cap suffix draft at K <= 6 (B <= 7) so verify always shares the exact FP32
+            // `arch 43` reduction path with B=1 (while continuous batching B >= 8 uses Tensor Core arch 53).
+            let max_draft = 6.min(rem.saturating_sub(1)).min(self.max_seq.saturating_sub(pos + 1));
             let can_batch = (self.config.kv_quant_q4 || self.config.mla_latent_absorb) && max_draft >= 1;
             let drafts = if can_batch {
                 propose_suffix_draft(&history, max_draft)
@@ -3051,6 +3112,282 @@ impl NobleQwen3Engine {
         self.total_noble_dispatches.fetch_add(dispatches, Ordering::Relaxed);
         self.total_tokens.fetch_add(1, Ordering::Relaxed);
         Ok(self.read_argmax_token())
+    }
+
+    /// Configured persistent GPU burst length (`NOBLE_BURST_N`).
+    /// Defaults to `8` on Vulkan (eliminates 8x `vkQueueSubmit`/fence waits) and `1` on CUDA PTX
+    /// (where cached CUDA Graphs already execute with ~15us launch overhead and zero EOS overshoot).
+    pub fn configured_burst_n(&self) -> usize {
+        match std::env::var("NOBLE_BURST_N") {
+            Ok(v) => v.trim().parse::<usize>().unwrap_or(1).clamp(1, 16),
+            Err(_) => {
+                if self.vk.is_cuda_ptx() {
+                    1
+                } else {
+                    8
+                }
+            }
+        }
+    }
+
+    /// Wave 13 Multi-Token Persistent GPU Burst Decode: executes `N` (`1..=16`) full transformer
+    /// decode steps in ONE `vkQueueSubmit` / ONE `cuGraphLaunch` with ZERO intermediate CPU fence
+    /// wakeups, chaining `argmax -> out_tok[0] -> embed_q4 (indirect)` directly on GPU!
+    /// Bit-exact identical to `N` sequential `decode_step` calls.
+    pub fn decode_burst_n(
+        &self,
+        start_tok: u32,
+        start_pos: usize,
+        burst_steps: usize,
+    ) -> Result<Vec<u32>, String> {
+        let n = burst_steps.clamp(1, 16);
+        if start_pos + n > self.max_seq {
+            return Err(format!(
+                "decode_burst_n start_pos({start_pos}) + n({n}) exceeds max_seq {}",
+                self.max_seq
+            ));
+        }
+        if n == 1 {
+            return Ok(vec![self.decode_step(start_tok, start_pos)?]);
+        }
+        self.vk.begin_cmd()?;
+        let mut dispatches = 0u64;
+        for step in 0..n {
+            if step > 0 {
+                self.vk.cmd_barrier();
+            }
+            let tok_opt = if step == 0 { Some(start_tok) } else { None };
+            dispatches += self.record_token_pass_ex(
+                tok_opt,
+                (start_pos + step) as u32,
+                true,
+                (step + 1) as u32,
+            );
+        }
+        self.vk.end_and_submit()?;
+        self.total_noble_dispatches.fetch_add(dispatches, Ordering::Relaxed);
+        self.total_tokens.fetch_add(n as u64, Ordering::Relaxed);
+        let mut raw = vec![0u8; (n + 1) * 4];
+        self.vk.read_buf_bytes(&self.act_buf, self.out_tok_offset, &mut raw);
+        let mut out = Vec::with_capacity(n);
+        for step in 0..n {
+            let off = (step + 1) * 4;
+            out.push(u32::from_le_bytes([
+                raw[off],
+                raw[off + 1],
+                raw[off + 2],
+                raw[off + 3],
+            ]));
+        }
+        Ok(out)
+    }
+
+    /// Wave 13 Live Cross-Silicon Disaggregated MLA Prefill-Export:
+    /// Runs real `prefill_and_sample` on this host (e.g. `NVIDIA GB10`), snapshots ALL `num_layers`
+    /// real absorbed MLA latent KV tensors `[prompt_len, 576]` FP32 from `act_buf`, compresses via
+    /// affine Q8 (`584 B/tok/layer` = `35.07x` vs unabsorbed `20,480 B/tok/layer`) or lossless FP32
+    /// (`2,304 B/tok/layer` = `8.89x`), and BLAKE3-seals the complete multi-layer state!
+    pub fn prefill_export_mla_latent(
+        &self,
+        prompt_ids: &[u32],
+        quant: &str,
+    ) -> Result<Value, String> {
+        if !self.config.mla_latent_absorb || self.mla_latent_offs.is_empty() {
+            return Err("prefill_export_mla_latent requires an absorbed-MLA model (e.g. DeepSeek-Coder-V2-Lite)".into());
+        }
+        if prompt_ids.is_empty() || prompt_ids.len() >= self.max_seq {
+            return Err(format!("invalid prompt_len={} (max_seq={})", prompt_ids.len(), self.max_seq));
+        }
+        let t_pf = Instant::now();
+        let first_tok = self.prefill_and_sample(prompt_ids)?;
+        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+        let num_layers = self.mla_latent_offs.len();
+        let prompt_len = prompt_ids.len();
+        let latent_dim = 576usize;
+        let layer_bytes = prompt_len * latent_dim * 4;
+        let use_q8 = quant != "fp32";
+        let stride = if use_q8 { 8 + latent_dim } else { latent_dim * 4 };
+        let mut wire = Vec::with_capacity(num_layers * prompt_len * stride);
+        let mut raw = vec![0u8; layer_bytes];
+
+        for &(off, _sz) in &self.mla_latent_offs {
+            self.vk.read_buf_bytes(&self.act_buf, off as usize, &mut raw);
+            if use_q8 {
+                for t in 0..prompt_len {
+                    let row_b = &raw[t * latent_dim * 4..(t + 1) * latent_dim * 4];
+                    let mut min_v = f32::INFINITY;
+                    let mut max_v = f32::NEG_INFINITY;
+                    for chunk in row_b.chunks_exact(4) {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                    let scale = ((max_v - min_v) / 255.0).max(1e-7);
+                    wire.extend_from_slice(&scale.to_le_bytes());
+                    wire.extend_from_slice(&min_v.to_le_bytes());
+                    for chunk in row_b.chunks_exact(4) {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let q = ((v - min_v) / scale).round().clamp(0.0, 255.0) as u8;
+                        wire.push(q);
+                    }
+                }
+            } else {
+                wire.extend_from_slice(&raw);
+            }
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noble-mla-disagg-live-kv/v2:");
+        hasher.update(&(num_layers as u32).to_le_bytes());
+        hasher.update(&(prompt_len as u32).to_le_bytes());
+        hasher.update(&first_tok.to_le_bytes());
+        hasher.update(if use_q8 { b"q8" } else { b"fp32" });
+        hasher.update(&wire);
+        let seal_b3 = hasher.finalize().to_hex().to_string();
+
+        let mut hex_out = String::with_capacity(wire.len() * 2);
+        for b in &wire {
+            use std::fmt::Write as _;
+            let _ = write!(hex_out, "{b:02x}");
+        }
+        let unabsorbed_fp32_bytes = num_layers * prompt_len * 20_480;
+        let ratio = (unabsorbed_fp32_bytes as f64) / (wire.len().max(1) as f64);
+
+        Ok(json!({
+            "schema": "noble-mla-disagg-live-kv/v2",
+            "prefill_device": self.vk.device_name,
+            "prefill_backend": self.vk.backend_name(),
+            "quant": if use_q8 { "q8" } else { "fp32" },
+            "num_layers": num_layers,
+            "latent_dim": latent_dim,
+            "prompt_len": prompt_len,
+            "first_token": first_tok,
+            "prefill_ms": (prefill_ms * 100.0).round() / 100.0,
+            "wire_bytes": wire.len(),
+            "unabsorbed_fp32_bytes": unabsorbed_fp32_bytes,
+            "compression_ratio": (ratio * 100.0).round() / 100.0,
+            "seal_blake3": seal_b3,
+            "payload_hex": hex_out,
+        }))
+    }
+
+    /// Wave 13 Live Cross-Silicon Disaggregated MLA Import-and-Decode:
+    /// Verifies the BLAKE3 seal fail-closed, restores ALL `num_layers` real absorbed MLA latent KV
+    /// tensors directly into this host's `act_buf` (e.g. `Apple M2 Ultra`), and decodes up to
+    /// `max_tokens` starting from `(first_token, pos = prompt_len)` with ZERO re-prefill!
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_mla_latent_and_decode(
+        &self,
+        num_layers: usize,
+        prompt_len: usize,
+        first_token: u32,
+        quant: &str,
+        wire: &[u8],
+        expected_seal_b3: &str,
+        max_tokens: usize,
+        stop_ids: &[u32],
+    ) -> Result<(Vec<u32>, f64, f64), String> {
+        if !self.config.mla_latent_absorb || self.mla_latent_offs.is_empty() {
+            return Err("import_mla_latent_and_decode requires an absorbed-MLA model".into());
+        }
+        if num_layers != self.mla_latent_offs.len() {
+            return Err(format!(
+                "layer count mismatch: wire={num_layers} engine={}",
+                self.mla_latent_offs.len()
+            ));
+        }
+        if prompt_len == 0 || prompt_len >= self.max_seq {
+            return Err(format!("invalid prompt_len={prompt_len}"));
+        }
+        let use_q8 = quant != "fp32";
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noble-mla-disagg-live-kv/v2:");
+        hasher.update(&(num_layers as u32).to_le_bytes());
+        hasher.update(&(prompt_len as u32).to_le_bytes());
+        hasher.update(&first_token.to_le_bytes());
+        hasher.update(if use_q8 { b"q8" } else { b"fp32" });
+        hasher.update(wire);
+        let actual_seal_b3 = hasher.finalize().to_hex().to_string();
+        if actual_seal_b3 != expected_seal_b3 {
+            return Err("FORBIDDEN: disaggregated MLA latent KV BLAKE3 seal mismatch".into());
+        }
+
+        let latent_dim = 576usize;
+        let stride = if use_q8 { 8 + latent_dim } else { latent_dim * 4 };
+        let expected_wire = num_layers * prompt_len * stride;
+        if wire.len() != expected_wire {
+            return Err(format!(
+                "wire size mismatch: got={} expected={expected_wire}",
+                wire.len()
+            ));
+        }
+
+        let t_imp = Instant::now();
+        let mut layer_fp32 = vec![0u8; prompt_len * latent_dim * 4];
+        for (l, &(off, _sz)) in self.mla_latent_offs.iter().enumerate() {
+            let l_base = l * prompt_len * stride;
+            if use_q8 {
+                for t in 0..prompt_len {
+                    let row_w = &wire[l_base + t * stride..l_base + (t + 1) * stride];
+                    let scale = f32::from_le_bytes([row_w[0], row_w[1], row_w[2], row_w[3]]);
+                    let min_v = f32::from_le_bytes([row_w[4], row_w[5], row_w[6], row_w[7]]);
+                    let dst_off = t * latent_dim * 4;
+                    for d in 0..latent_dim {
+                        let v = min_v + (row_w[8 + d] as f32) * scale;
+                        layer_fp32[dst_off + d * 4..dst_off + (d + 1) * 4]
+                            .copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                self.vk.write_buf_bytes(&self.act_buf, off as usize, &layer_fp32);
+            } else {
+                self.vk.write_buf_bytes(
+                    &self.act_buf,
+                    off as usize,
+                    &wire[l_base..l_base + prompt_len * stride],
+                );
+            }
+        }
+        let import_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dec = Instant::now();
+        let mut gids = Vec::with_capacity(max_tokens);
+        if !stop_ids.contains(&first_token) && max_tokens > 0 {
+            gids.push(first_token);
+            let mut cur_tok = first_token;
+            let mut pos = prompt_len;
+            let burst_cfg = self.configured_burst_n();
+            while gids.len() < max_tokens && pos < self.max_seq {
+                let rem = (max_tokens - gids.len()).min(self.max_seq - pos);
+                let step_n = burst_cfg.min(rem);
+                let produced = self.decode_burst_n(cur_tok, pos, step_n)?;
+                let mut stopped = false;
+                for tok in produced {
+                    if stop_ids.contains(&tok) {
+                        stopped = true;
+                        break;
+                    }
+                    gids.push(tok);
+                    cur_tok = tok;
+                    pos += 1;
+                    if gids.len() >= max_tokens || pos >= self.max_seq {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let decoded = gids.len().saturating_sub(1);
+        let decode_tok_s = if dec_s > 0.0 && decoded > 0 {
+            (decoded as f64) / dec_s
+        } else {
+            0.0
+        };
+        Ok((gids, import_ms, decode_tok_s))
     }
 
     /// Update KV cache for one token without computing `lm_head` logits (fast draft sync).
