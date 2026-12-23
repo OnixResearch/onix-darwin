@@ -277,7 +277,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         return;
                     }
                 }
-            } else if use_spec && !stream_mode && state.suffix_spec_enabled && eng.config.kv_quant_q4 {
+            } else if use_spec && !stream_mode && state.suffix_spec_enabled && (eng.config.kv_quant_q4 || eng.config.mla_latent_absorb) {
                 match eng.suffix_speculative_generate(&prompt_ids, max_tokens, &state.stop_token_ids, use_cache) {
                     Ok((ids, stats)) => (ids, stats.prefill_ms, stats.prefix_cache_hit_tokens, stats.decode_tok_s, stats.mean_accepted_per_step),
                     Err(e) => {
@@ -381,7 +381,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "prefill_ms": (prefill_ms * 10.0).round() / 10.0,
                         "prefix_cache_hit_tokens": prefix_hit_toks,
                         "decode_tok_s": (dec_tps * 100.0).round() / 100.0,
-                        "kv_quant": if state.model_config.kv_quant_q4 { "q4" } else { "fp32" },
+                        "kv_quant": if state.model_config.mla_latent_absorb { "mla_latent_fp32" } else if state.model_config.kv_quant_q4 { "q4" } else { "fp32" },
                         "moe_expert_bits": state.model_config.moe_expert_bits,
                         "spec_mean_accepted": mean_spec_acc
                     }
@@ -457,7 +457,7 @@ fn main() -> Result<(), String> {
         i += 1;
     }
 
-    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 43-shader NFAT v3 admission...");
+    eprintln!("[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 53-shader NFAT v3 admission...");
     let admitted = admit_noble_bundle(&bundle_dir)?;
     eprintln!(
         "[onix-noble-qwen3-serve] ADMITTED: npkg={}B (b3={}) nfat3={}B (b3={}) shaders={} lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",

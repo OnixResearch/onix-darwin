@@ -16,14 +16,14 @@ use std::path::PathBuf;
 /// Prefix-cache granularity in tokens (aligned to fast `prefill4` multiples).
 pub const RADIX_BLOCK_TOKENS: usize = 16;
 
-/// Zero-GPU-submit suffix-match draft predictor (`max_draft <= 3`, verifying up to 4 tokens/pass).
+/// Zero-GPU-submit suffix-match draft predictor (`max_draft <= 7`, verifying up to 8 tokens/pass).
 pub fn propose_suffix_draft(history: &[u32], max_draft: usize) -> Vec<u32> {
-    let cap = max_draft.min(3);
+    let cap = max_draft.min(7);
     if cap == 0 || history.len() < 4 {
         return Vec::new();
     }
     let n = history.len();
-    for needle_len in (2..=6).rev() {
+    for needle_len in (2..=8).rev() {
         if n <= needle_len + 1 {
             continue;
         }
@@ -157,12 +157,14 @@ impl RadixKvCache {
             return;
         }
         let mut blob = Vec::new();
-        blob.extend_from_slice(b"NQ4K");
+        blob.extend_from_slice(b"NQ4L");
         blob.extend_from_slice(&(entry.prefix_len as u32).to_le_bytes());
         blob.extend_from_slice(&(entry.layers.len() as u32).to_le_bytes());
         for l in &entry.layers {
             blob.extend_from_slice(&(l.kq.len() as u32).to_le_bytes());
             blob.extend_from_slice(&(l.km.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&(l.vq.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&(l.vm.len() as u32).to_le_bytes());
             blob.extend_from_slice(&l.kq);
             blob.extend_from_slice(&l.km);
             blob.extend_from_slice(&l.vq);
@@ -177,7 +179,11 @@ impl RadixKvCache {
     fn load_from_disk(&self, key: &[u8; 32], expected_len: usize) -> Option<RadixKvEntry> {
         let path = self.disk_path(key)?;
         let blob = std::fs::read(&path).ok()?;
-        if blob.len() < 12 || &blob[0..4] != b"NQ4K" {
+        if blob.len() < 12 {
+            return None;
+        }
+        let is_v2 = &blob[0..4] == b"NQ4L";
+        if !is_v2 && &blob[0..4] != b"NQ4K" {
             return None;
         }
         let plen = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
@@ -188,24 +194,37 @@ impl RadixKvCache {
         let mut cur = 12usize;
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            if cur + 8 > blob.len() {
-                return None;
-            }
-            let q_len = u32::from_le_bytes([blob[cur], blob[cur + 1], blob[cur + 2], blob[cur + 3]]) as usize;
-            let m_len = u32::from_le_bytes([blob[cur + 4], blob[cur + 5], blob[cur + 6], blob[cur + 7]]) as usize;
-            cur += 8;
-            let need = q_len.checked_mul(2)?.checked_add(m_len.checked_mul(2)?)?;
+            let (kq_len, km_len, vq_len, vm_len) = if is_v2 {
+                if cur + 16 > blob.len() {
+                    return None;
+                }
+                let a = u32::from_le_bytes([blob[cur], blob[cur + 1], blob[cur + 2], blob[cur + 3]]) as usize;
+                let b = u32::from_le_bytes([blob[cur + 4], blob[cur + 5], blob[cur + 6], blob[cur + 7]]) as usize;
+                let c = u32::from_le_bytes([blob[cur + 8], blob[cur + 9], blob[cur + 10], blob[cur + 11]]) as usize;
+                let d = u32::from_le_bytes([blob[cur + 12], blob[cur + 13], blob[cur + 14], blob[cur + 15]]) as usize;
+                cur += 16;
+                (a, b, c, d)
+            } else {
+                if cur + 8 > blob.len() {
+                    return None;
+                }
+                let q_len = u32::from_le_bytes([blob[cur], blob[cur + 1], blob[cur + 2], blob[cur + 3]]) as usize;
+                let m_len = u32::from_le_bytes([blob[cur + 4], blob[cur + 5], blob[cur + 6], blob[cur + 7]]) as usize;
+                cur += 8;
+                (q_len, m_len, q_len, m_len)
+            };
+            let need = kq_len.checked_add(km_len)?.checked_add(vq_len)?.checked_add(vm_len)?;
             if cur + need > blob.len() {
                 return None;
             }
-            let kq = blob[cur..cur + q_len].to_vec();
-            cur += q_len;
-            let km = blob[cur..cur + m_len].to_vec();
-            cur += m_len;
-            let vq = blob[cur..cur + q_len].to_vec();
-            cur += q_len;
-            let vm = blob[cur..cur + m_len].to_vec();
-            cur += m_len;
+            let kq = blob[cur..cur + kq_len].to_vec();
+            cur += kq_len;
+            let km = blob[cur..cur + km_len].to_vec();
+            cur += km_len;
+            let vq = blob[cur..cur + vq_len].to_vec();
+            cur += vq_len;
+            let vm = blob[cur..cur + vm_len].to_vec();
+            cur += vm_len;
             layers.push(CachedLayerQ4Kv { kq, km, vq, vm });
         }
         Some(RadixKvEntry { prefix_len: plen, layers })
@@ -336,16 +355,173 @@ pub fn requantize_q4_to_q2_bf16(
     Ok(RequantizedQ2Tensor { weights: w_q2, scales: s_q2, biases: b_q2 })
 }
 
+/// Wave 9: Dequantize DeepSeek MLA `kv_b_proj` (`[H * 256, 512]` MLX Q4 group_size=64 BF16)
+/// ONCE at load time into two contiguous BF16 weight absorption matrices:
+/// - `w_uk_t`: `[H, 512, 128]` BF16 (`W_UK_T[h, c, d] = W_UK[h, d, c]`) for `arch_id = 55`
+/// - `w_uv`:   `[H, 128, 512]` BF16 (`W_UV[h, d, c]`) for `arch_id = 57`
+///
+/// Enables true 8.89x-compressed lossless latent KV cache (`[max_seq, 576]` FP32) with zero
+/// `kv_b_proj` materialization during decode or batched prefill/speculative verification.
+pub struct AbsorbedMlaWeights {
+    pub w_uk_t_bf16: Vec<u8>,
+    pub w_uv_bf16: Vec<u8>,
+}
+
+pub fn dequantize_mla_kv_b_proj_to_bf16(
+    w_q4_bytes: &[u8],
+    s_bf16_bytes: &[u8],
+    b_bf16_bytes: &[u8],
+    num_heads: usize,
+) -> Result<AbsorbedMlaWeights, String> {
+    const D_NOPE: usize = 128;
+    const D_V: usize = 128;
+    const D_C: usize = 512;
+    const GROUPS_PER_ROW: usize = D_C / 64; // 8 groups of 64
+    const W_ROW_BYTES: usize = GROUPS_PER_ROW * 32; // 256 bytes/row
+    const S_ROW_BYTES: usize = GROUPS_PER_ROW * 2; // 16 bytes/row
+    let total_rows = num_heads * (D_NOPE + D_V);
+    if w_q4_bytes.len() != total_rows * W_ROW_BYTES
+        || s_bf16_bytes.len() != total_rows * S_ROW_BYTES
+        || b_bf16_bytes.len() != total_rows * S_ROW_BYTES
+    {
+        return Err(format!(
+            "kv_b_proj Q4 byte size mismatch for H={num_heads}: w={} s={} b={}",
+            w_q4_bytes.len(),
+            s_bf16_bytes.len(),
+            b_bf16_bytes.len()
+        ));
+    }
+
+    let mut w_uk_t_bf16 = vec![0u8; num_heads * D_C * D_NOPE * 2];
+    let mut w_uv_bf16 = vec![0u8; num_heads * D_V * D_C * 2];
+
+    for h in 0..num_heads {
+        // 1. W_UK rows [h*256 .. h*256 + 128] -> transposed W_UK_T[h, c, d]
+        for d in 0..D_NOPE {
+            let row = h * (D_NOPE + D_V) + d;
+            let w_base = row * W_ROW_BYTES;
+            let s_base = row * S_ROW_BYTES;
+            for g in 0..GROUPS_PER_ROW {
+                let s = bf16_to_f32(u16::from_le_bytes([
+                    s_bf16_bytes[s_base + g * 2],
+                    s_bf16_bytes[s_base + g * 2 + 1],
+                ]));
+                let b = bf16_to_f32(u16::from_le_bytes([
+                    b_bf16_bytes[s_base + g * 2],
+                    b_bf16_bytes[s_base + g * 2 + 1],
+                ]));
+                let gw = w_base + g * 32;
+                for bi in 0..32usize {
+                    let byte = w_q4_bytes[gw + bi];
+                    let c0 = g * 64 + bi * 2;
+                    let c1 = c0 + 1;
+                    let v0 = f32_to_bf16(f32::from(byte & 0x0F) * s + b).to_le_bytes();
+                    let v1 = f32_to_bf16(f32::from(byte >> 4) * s + b).to_le_bytes();
+                    let dst0 = ((h * D_C + c0) * D_NOPE + d) * 2;
+                    let dst1 = ((h * D_C + c1) * D_NOPE + d) * 2;
+                    w_uk_t_bf16[dst0] = v0[0];
+                    w_uk_t_bf16[dst0 + 1] = v0[1];
+                    w_uk_t_bf16[dst1] = v1[0];
+                    w_uk_t_bf16[dst1 + 1] = v1[1];
+                }
+            }
+        }
+        // 2. W_UV rows [h*256 + 128 .. h*256 + 256] -> direct W_UV[h, d, c]
+        for d in 0..D_V {
+            let row = h * (D_NOPE + D_V) + D_NOPE + d;
+            let w_base = row * W_ROW_BYTES;
+            let s_base = row * S_ROW_BYTES;
+            let dst_row = (h * D_V + d) * D_C * 2;
+            for g in 0..GROUPS_PER_ROW {
+                let s = bf16_to_f32(u16::from_le_bytes([
+                    s_bf16_bytes[s_base + g * 2],
+                    s_bf16_bytes[s_base + g * 2 + 1],
+                ]));
+                let b = bf16_to_f32(u16::from_le_bytes([
+                    b_bf16_bytes[s_base + g * 2],
+                    b_bf16_bytes[s_base + g * 2 + 1],
+                ]));
+                let gw = w_base + g * 32;
+                for bi in 0..32usize {
+                    let byte = w_q4_bytes[gw + bi];
+                    let c0 = g * 64 + bi * 2;
+                    let v0 = f32_to_bf16(f32::from(byte & 0x0F) * s + b).to_le_bytes();
+                    let v1 = f32_to_bf16(f32::from(byte >> 4) * s + b).to_le_bytes();
+                    let dst0 = dst_row + c0 * 2;
+                    w_uv_bf16[dst0] = v0[0];
+                    w_uv_bf16[dst0 + 1] = v0[1];
+                    w_uv_bf16[dst0 + 2] = v1[0];
+                    w_uv_bf16[dst0 + 3] = v1[1];
+                }
+            }
+        }
+    }
+
+    Ok(AbsorbedMlaWeights { w_uk_t_bf16, w_uv_bf16 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn suffix_draft_predicts_repeated_code_patterns_with_zero_gpu_cost() {
-        let hist = vec![10, 20, 30, 40, 50, 60, 99, 10, 20, 30];
+        let hist = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 99, 10, 20, 30];
         assert_eq!(propose_suffix_draft(&hist, 3), vec![40, 50, 60]);
+        assert_eq!(propose_suffix_draft(&hist, 7), vec![40, 50, 60, 70, 80, 90, 100]);
         let unique = vec![1, 2, 3, 4, 5, 6];
-        assert!(propose_suffix_draft(&unique, 3).is_empty());
+        assert!(propose_suffix_draft(&unique, 7).is_empty());
+    }
+
+    #[test]
+    fn mla_kv_b_proj_absorption_preserves_bilinear_transpose_identity() {
+        let num_heads = 2usize;
+        let total_rows = num_heads * 256;
+        let mut w4 = vec![0u8; total_rows * 256];
+        let mut s4 = vec![0u8; total_rows * 16];
+        let mut b4 = vec![0u8; total_rows * 16];
+        for (i, b) in w4.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let s_bits = f32_to_bf16(0.0625).to_le_bytes();
+        let b_bits = f32_to_bf16(-0.5).to_le_bytes();
+        for g in 0..(total_rows * 8) {
+            s4[g * 2..g * 2 + 2].copy_from_slice(&s_bits);
+            b4[g * 2..g * 2 + 2].copy_from_slice(&b_bits);
+        }
+        let abs = dequantize_mla_kv_b_proj_to_bf16(&w4, &s4, &b4, num_heads).expect("absorb");
+        assert_eq!(abs.w_uk_t_bf16.len(), num_heads * 512 * 128 * 2);
+        assert_eq!(abs.w_uv_bf16.len(), num_heads * 128 * 512 * 2);
+
+        // Verify dot(q_nope @ W_UK, c_kv) == dot(q_nope, W_UK @ c_kv) on head 1
+        let q: Vec<f32> = (0..128).map(|i| ((i as f32) - 64.0) * 0.01).collect();
+        let c: Vec<f32> = (0..512).map(|i| ((i as f32) - 256.0) * 0.005).collect();
+        let h = 1usize;
+        let mut lhs = 0.0f32;
+        for (ci, &c_val) in c.iter().enumerate() {
+            let mut qa = 0.0f32;
+            for (d, &q_val) in q.iter().enumerate() {
+                let off = ((h * 512 + ci) * 128 + d) * 2;
+                let w = bf16_to_f32(u16::from_le_bytes([abs.w_uk_t_bf16[off], abs.w_uk_t_bf16[off + 1]]));
+                qa += q_val * w;
+            }
+            lhs += qa * c_val;
+        }
+        let mut rhs = 0.0f32;
+        for (d, &q_val) in q.iter().enumerate() {
+            let row = h * 256 + d;
+            let mut kn = 0.0f32;
+            for g in 0..8 {
+                for bi in 0..32 {
+                    let byte = w4[row * 256 + g * 32 + bi];
+                    let w0 = f32::from(byte & 0x0F) * 0.0625 - 0.5;
+                    let w1 = f32::from(byte >> 4) * 0.0625 - 0.5;
+                    kn += w0 * c[g * 64 + bi * 2] + w1 * c[g * 64 + bi * 2 + 1];
+                }
+            }
+            rhs += q_val * kn;
+        }
+        assert!((lhs - rhs).abs() < 1e-4, "bilinear mismatch: lhs={lhs} rhs={rhs}");
     }
 
     #[test]
