@@ -26,6 +26,7 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_EMBED_Q4, NFAT_ARCH_BOREALIS_GQA_ATTN_DECODE,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
+    NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED, NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT,
     NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE, NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE,
@@ -59,7 +60,7 @@ use crate::cuda_ptx::{
 use crate::metal::METAL_UNIVERSAL_SLICE_CONTRACTS;
 use crate::noble_store::{
     load_noble_artifacts, verify_composed_fn_chain, ComposedFnChainSpec, NobleArtifactSource,
-    NobleStoreFnNode, NobleStoreStatus,
+    NobleStoreFnFusionNode, NobleStoreFnNode, NobleStoreStatus,
 };
 
 const AMX_V2_KERNEL_VALID_PRED: &str = "NobleAmxV2.amxKernelWordsValid";
@@ -117,6 +118,7 @@ pub(crate) struct NobleAdmissionAttestation {
     pub(crate) tamper_self_test_rejected: bool,
     pub(crate) fn_nodes_bound_to_nfat: usize,
     pub(crate) composed_fn_chains_admitted: usize,
+    pub(crate) fn_fusions_admitted: usize,
     pub(crate) fn_chain_tamper_self_test_rejected: bool,
     pub(crate) amx_wx_rx_executed: bool,
     pub(crate) amx_wx_int4_lut_max_abs_err: i64,
@@ -132,6 +134,7 @@ pub(crate) struct AdmittedNobleBundle {
     pub(crate) ptx_by_arch: BTreeMap<u32, String>,
     pub(crate) fn_catalog: BTreeMap<String, NobleStoreFnNode>,
     pub(crate) composed_chains: BTreeMap<String, ComposedFnChainSpec>,
+    pub(crate) fn_fusions: BTreeMap<String, NobleStoreFnFusionNode>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -391,6 +394,8 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
         NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576,
         NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16,
         NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16,
+        NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED,
+        NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT,
     ];
     let mut spirv_by_arch = BTreeMap::new();
     let mut shaders = Vec::with_capacity(arch_ids.len());
@@ -528,9 +533,9 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
                 }
             }
         }
-        if fn_nodes_bound_to_nfat != 159 {
+        if fn_nodes_bound_to_nfat != 165 {
             return Err(format!(
-                "FAIL-CLOSED: expected 159 standalone store fn nodes bound to LMS-pinned NFAT, got {fn_nodes_bound_to_nfat}"
+                "FAIL-CLOSED: expected 165 standalone store fn nodes bound to LMS-pinned NFAT, got {fn_nodes_bound_to_nfat}"
             ));
         }
         if loaded.composed_chains.is_empty() {
@@ -563,6 +568,7 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
     let metal_shaders_admitted = metal_shaders.len();
     let ptx_shaders_admitted = ptx_shaders.len();
     let composed_fn_chains_admitted = loaded.composed_chains.len();
+    let fn_fusions_admitted = loaded.fn_fusions.len();
     Ok(AdmittedNobleBundle {
         attestation: NobleAdmissionAttestation {
             noble_admitted: true,
@@ -588,6 +594,7 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
             tamper_self_test_rejected: tamper_rejected,
             fn_nodes_bound_to_nfat,
             composed_fn_chains_admitted,
+            fn_fusions_admitted,
             fn_chain_tamper_self_test_rejected,
             amx_wx_rx_executed,
             amx_wx_int4_lut_max_abs_err: lut_err,
@@ -600,6 +607,7 @@ pub fn admit_noble_bundle(source: &NobleArtifactSource) -> Result<AdmittedNobleB
         ptx_by_arch,
         fn_catalog: loaded.fn_catalog,
         composed_chains: loaded.composed_chains,
+        fn_fusions: loaded.fn_fusions,
     })
 }
 
@@ -963,10 +971,13 @@ pub fn admit_noble_ptx_bundle(
     let mut bad_ptx = ptx_nfat_bytes.to_vec();
     let last_idx = bad_ptx.len().saturating_sub(1);
     bad_ptx[last_idx] ^= 0x01;
+    let last_ptx_c = ptx_universal_53_contracts()
+        .pop()
+        .ok_or_else(|| "empty ptx contract table".to_string())?;
     let ptx_tamper_rejected = match parse_nfat_v3_ptx_slice(
         &bad_ptx,
-        2058,
-        "noble_residual_rmsnorm_vec4_bf16",
+        last_ptx_c.ptx_arch_id,
+        last_ptx_c.entry_name,
     ) {
         Err(_) => true,
         Ok(s) => *blake3::hash(s.ptx_source.as_bytes()).as_bytes() != s.claimed_blake3,

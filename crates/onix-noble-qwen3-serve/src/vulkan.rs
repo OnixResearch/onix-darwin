@@ -1573,6 +1573,71 @@ impl VulkanContext {
         }
     }
 
+    /// Wave 15A Live Leaf Hot-Swap: compile a contract-preserving replacement SPIR-V (Vulkan) or
+    /// PTX (Blackwell CUDA) shader directly into a live `ComputePipeline` with zero restart!
+    pub fn create_compute_pipeline_hotswap(
+        &self,
+        payload_bytes: &[u8],
+        entry_name: &str,
+        binding_count: u32,
+        push_const_bytes: u32,
+    ) -> Result<ComputePipeline, String> {
+        match self.backend {
+            GpuBackend::Vulkan(_) => {
+                self.create_compute_pipeline(payload_bytes, entry_name, binding_count, push_const_bytes)
+            }
+            GpuBackend::CudaPtx(ref cu) => {
+                cu.bind_ctx()?;
+                let ptx_src = std::str::from_utf8(payload_bytes)
+                    .map_err(|e| format!("hot-swap PTX invalid UTF-8: {e}"))?;
+                let mut local_size = [32u32, 1, 1];
+                if let Some(line) = ptx_src.lines().find(|l| l.trim_start().starts_with(".reqntid ")) {
+                    let nums: Vec<u32> = line
+                        .trim_start()
+                        .trim_start_matches(".reqntid ")
+                        .split(',')
+                        .filter_map(|t| t.trim().parse::<u32>().ok())
+                        .collect();
+                    if nums.len() == 3 {
+                        local_size = [nums[0], nums[1], nums[2]];
+                    }
+                }
+                let c_ptx = CString::new(ptx_src)
+                    .map_err(|_| "hot-swap PTX contains NUL byte".to_string())?;
+                let mut module: *mut c_void = ptr::null_mut();
+                let rc = unsafe { (cu.api.cu_module_load_data)(&mut module, c_ptx.as_ptr().cast()) };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuModuleLoadData(hotswap {entry_name}) failed (CUresult={rc})"));
+                }
+                let c_name = CString::new(entry_name).map_err(|e| e.to_string())?;
+                let mut func: *mut c_void = ptr::null_mut();
+                let rc = unsafe { (cu.api.cu_module_get_function)(&mut func, module, c_name.as_ptr()) };
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuModuleGetFunction(hotswap {entry_name}) failed (CUresult={rc})"));
+                }
+                // Invalidate cached CUDA graphs so subsequent executions use the hot-swapped leaf
+                if let Ok(mut gc) = cu.graph_cache.lock() {
+                    gc.clear();
+                }
+                let mut pipes = cu
+                    .pipelines
+                    .lock()
+                    .map_err(|_| "CUDA pipeline table lock poisoned".to_string())?;
+                pipes.push(CudaPipelineEntry {
+                    _module: module,
+                    func,
+                    local_size,
+                });
+                let handle = pipes.len() as u64;
+                Ok(ComputePipeline {
+                    set_layout: 0,
+                    layout: 0,
+                    pipeline: handle,
+                })
+            }
+        }
+    }
+
     pub fn create_descriptor_pool(&self, max_sets: u32, max_ssbos: u32) -> Result<VkDescriptorPool, String> {
         match self.backend {
             GpuBackend::CudaPtx(_) => Ok(1),

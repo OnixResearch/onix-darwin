@@ -95,6 +95,8 @@ pub const NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576: u32 = 55;
 pub const NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576: u32 = 56;
 pub const NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16: u32 = 57;
 pub const NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16: u32 = 58;
+pub const NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED: u32 = 59;
+pub const NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT: u32 = 60;
 
 /// Disjoint `NFAT` v3 architecture ID offset for native Apple Metal 3.1 MSL compute slices.
 /// Every Metal slice carries `arch_id = NFAT_ARCH_METAL_OFFSET + spirv_arch_id` (`1006..=1058`),

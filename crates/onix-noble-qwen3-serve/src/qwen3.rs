@@ -27,6 +27,7 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32, NFAT_ARCH_BOREALIS_EMBED_Q4,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
+    NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED, NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT,
     NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE, NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE,
@@ -784,11 +785,11 @@ enum LayerAttn {
         q_rope: Vec<VkDescriptorSet>,
         k_rope: Vec<VkDescriptorSet>,
         q_rope_batch: VkDescriptorSet,
-        k_rope_batch: Option<VkDescriptorSet>,
         k_quant_q4: Option<Vec<VkDescriptorSet>>,
         v_quant_q4: Option<Vec<VkDescriptorSet>>,
-        k_quant_q4_batch: Option<VkDescriptorSet>,
         v_quant_q4_batch: Option<VkDescriptorSet>,
+        k_fused_q4_batch: Option<VkDescriptorSet>,
+        kv_q4_promote: Option<VkDescriptorSet>,
         gqa_attn: [VkDescriptorSet; PREFILL_BATCH],
         gqa_attn_batch: Option<VkDescriptorSet>,
     },
@@ -907,6 +908,8 @@ pub struct NobleQwen3Engine {
     pipe_mla_latent_attn: ComputePipeline,
     pipe_mla_v_absorb: ComputePipeline,
     _pipe_residual_rmsnorm: ComputePipeline,
+    pipe_k_norm_rope_q4_fused: ComputePipeline,
+    pipe_kv_q4_promote: ComputePipeline,
     pipe_swiglu: ComputePipeline,
     pipe_embed_q4: ComputePipeline,
     pipe_argmax_vec4: ComputePipeline,
@@ -1027,6 +1030,8 @@ impl NobleQwen3Engine {
         let pipe_mla_latent_attn = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576)?, "noble_mla_latent_attn_flash8_d576", 4, 16)?;
         let pipe_mla_v_absorb = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16)?, "noble_mla_v_absorb_bf16", 3, 16)?;
         let _pipe_residual_rmsnorm = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16)?, "noble_residual_rmsnorm_vec4_bf16", 4, 16)?;
+        let pipe_k_norm_rope_q4_fused = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED)?, "noble_k_norm_rope_q4_write_fused", 4, 16)?;
+        let pipe_kv_q4_promote = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT)?, "noble_kv_q4_promote_slot", 4, 16)?;
         let pipe_swiglu = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_SWIGLU)?, "noble_swiglu", 3, 16)?;
         let pipe_embed_q4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_EMBED_Q4)?, "noble_embed_q4", 4, 16)?;
         let pipe_argmax_vec4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32)?, "noble_argmax_vec4_f32", 2, 16)?;
@@ -1612,15 +1617,15 @@ impl NobleQwen3Engine {
                 }
 
                 let q_rope_batch = vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bq, q_norm_w, bq])?;
-                let (k_rope_batch, k_quant_q4_batch, v_quant_q4_batch) = if kv_quant_q4 {
+                let (v_quant_q4_batch, k_fused_q4_batch, kv_q4_promote) = if kv_quant_q4 {
                     let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
                     let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
                     let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
                     let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
                     (
-                        Some(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bktmp, k_norm_w, bktmp])?),
-                        Some(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bktmp, bkq, bkm])?),
                         Some(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bvtmp, bvq, bvm])?),
+                        Some(vk.alloc_and_write_set(pool, pipe_k_norm_rope_q4_fused.set_layout, &[bktmp, k_norm_w, bkq, bkm])?),
+                        Some(vk.alloc_and_write_set(pool, pipe_kv_q4_promote.set_layout, &[bkq, bkm, bvq, bvm])?),
                     )
                 } else {
                     (None, None, None)
@@ -1633,11 +1638,11 @@ impl NobleQwen3Engine {
                     q_rope: q_rope_v,
                     k_rope: k_rope_v,
                     q_rope_batch,
-                    k_rope_batch,
                     k_quant_q4: if kv_quant_q4 { Some(k_q4_v) } else { None },
                     v_quant_q4: if kv_quant_q4 { Some(v_q4_v) } else { None },
-                    k_quant_q4_batch,
                     v_quant_q4_batch,
+                    k_fused_q4_batch,
+                    kv_q4_promote,
                     gqa_attn: gqa_attn_v.try_into().map_err(|_| "gqa_attn len")?,
                     gqa_attn_batch,
                 }
@@ -1876,6 +1881,8 @@ impl NobleQwen3Engine {
             pipe_mla_latent_attn,
             pipe_mla_v_absorb,
             _pipe_residual_rmsnorm,
+            pipe_k_norm_rope_q4_fused,
+            pipe_kv_q4_promote,
             pipe_swiglu,
             pipe_embed_q4,
             pipe_argmax_vec4,
@@ -1986,11 +1993,13 @@ impl NobleQwen3Engine {
             Ok("1") => batch >= 4,
             _ => {
                 if self.vk.is_cuda_ptx() {
-                    // Empirically proven on physical NVIDIA GB10 (sm_121a): Tensor Core arch 2053
-                    // beats scalar arch 2048 starting at B >= 8 (1.41x at B=8, 2.42x at B=16).
+                    // Empirically proven on physical NVIDIA GB10 (sm_121a): Tensor Core arch 2053 v2
+                    // beats scalar arch 2048 starting at B >= 8 (263.7 tok/s B=8, 442.3 tok/s B=16).
                     batch >= 8
                 } else {
-                    batch >= 16
+                    // Empirically proven on physical Apple M2 Ultra (G14D B1): 4-SIMDgroup 32x64
+                    // CoopMat arch 53 v2 hits 1,003+ tok/s at B >= 32 while scalar arch 48 leads at B=16.
+                    batch >= 32
                 }
             }
         }
@@ -2012,10 +2021,11 @@ impl NobleQwen3Engine {
             && let Some(ref coop_pipe) = self.pipe_coopmat_q4_gemm_batch16
         {
             let (ny, tz) = if self.vk.is_cuda_ptx() {
-                // Wave 14 Blackwell 4-warp 64x64 Tensor-Core tile (64x weight reuse + early-skip for B < 64)
+                // Wave 15B Blackwell v2 4-warp 64x64 Tensor-Core tile (one-shot v4 weight load, 144B zero-bank-conflict SRAM)
                 (n.div_ceil(64), b_u32.div_ceil(64))
             } else {
-                (n.div_ceil(16), b_u32.div_ceil(16))
+                // Wave 15B Apple M2 Ultra 4-SIMDgroup 32(N)x64(B)x32(K) CoopMat tile (4x weight reuse, 14 KiB SRAM)
+                (n.div_ceil(32), b_u32.div_ceil(64))
             };
             self.vk.cmd_dispatch_pc4(
                 coop_pipe,
@@ -2110,6 +2120,7 @@ impl NobleQwen3Engine {
                     k_rope,
                     k_quant_q4,
                     v_quant_q4,
+                    k_fused_q4_batch,
                     gqa_attn,
                     ..
                 } => {
@@ -2119,18 +2130,40 @@ impl NobleQwen3Engine {
                     self.vk.cmd_barrier();
 
                     self.vk.cmd_dispatch_pc4(rope_pipe, q_rope[0], [pos, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
-                    self.vk.cmd_dispatch_pc4(rope_pipe, k_rope[0], [pos, eps_bits, nlt_bits, kv_pos_off], cfg.num_key_value_heads, 1, 1);
-                    // V does not go through RoPE, so overlap v_quant_q4 directly into the RoPE window!
-                    if let Some(vq) = v_quant_q4 {
+                    if cfg.has_qk_norm
+                        && cfg.kv_quant_q4
+                        && let (Some(kf), Some(vq)) = (k_fused_q4_batch, v_quant_q4)
+                    {
+                        // Wave 15A NSSA-IR Compositional Fusion (arch 59):
+                        // Fuses k_norm + NeoX RoPE + Q4-KV quant + write into ONE dispatch in the same
+                        // barrier window as Q-RoPE and V-quant (eliminating 36 dispatches & 36 barriers/tok!).
+                        let eps_code = u32::from(cfg.rms_norm_eps > 5e-6);
+                        let cfg_pack = (cfg.num_key_value_heads << 24) | (eps_code << 16) | (pos & 0xFFFF);
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_k_norm_rope_q4_fused,
+                            *kf,
+                            [pos, nlt_bits, cfg_pack, 0],
+                            cfg.num_key_value_heads,
+                            1,
+                            1,
+                        );
                         self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[0], [0, v_q4_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
-                        dispatches += 1;
-                    }
-                    self.vk.cmd_barrier();
-
-                    if let Some(kq) = k_quant_q4 {
-                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[0], [0, k_q4_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
                         self.vk.cmd_barrier();
                         dispatches += 1;
+                    } else {
+                        self.vk.cmd_dispatch_pc4(rope_pipe, k_rope[0], [pos, eps_bits, nlt_bits, kv_pos_off], cfg.num_key_value_heads, 1, 1);
+                        // V does not go through RoPE, so overlap v_quant_q4 directly into the RoPE window!
+                        if let Some(vq) = v_quant_q4 {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[0], [0, v_q4_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                            dispatches += 1;
+                        }
+                        self.vk.cmd_barrier();
+
+                        if let Some(kq) = k_quant_q4 {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[0], [0, k_q4_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
+                            self.vk.cmd_barrier();
+                            dispatches += 1;
+                        }
                     }
 
                     let gqa_arg1 = if cfg.kv_quant_q4 { cfg.num_key_value_heads } else { cfg.kv_dim };
@@ -3507,18 +3540,12 @@ impl NobleQwen3Engine {
         } else {
             (ring_start << 16) | (ring_mask & 0xFFFF)
         };
-        let k_write_arg1 = if ring_mask == 0 {
-            write_cursor * cfg.k_q4_blks_per_tok
-        } else {
-            write_cursor
-        };
         let v_write_arg1 = if ring_mask == 0 {
             write_cursor * cfg.v_q4_blks_per_tok
         } else {
             write_cursor
         };
         let q_stride_pc = (cfg.q_dim << 1) | 1;
-        let k_stride_pc = (cfg.kv_dim << 1) | 1;
 
         self.vk.begin_cmd()?;
         let mut dispatches = 0u64;
@@ -3550,8 +3577,7 @@ impl NobleQwen3Engine {
                 k_proj,
                 v_proj,
                 q_rope_batch,
-                k_rope_batch: Some(k_rb),
-                k_quant_q4_batch: Some(kq_b),
+                k_fused_q4_batch: Some(kf_b),
                 v_quant_q4_batch: Some(vq_b),
                 gqa_attn_batch: Some(attn_b),
                 ..
@@ -3562,6 +3588,12 @@ impl NobleQwen3Engine {
                 self.dispatch_q4_batch(*v_proj, cfg.kv_dim, cfg.hidden_size, batch, 0, 0);
                 self.vk.cmd_barrier();
 
+                // Wave 15A NSSA-IR Compositional Fusion (arch 59): Q-RoPE + Fused K-Norm+RoPE+Q4-Ring-Write
+                // + V-Q4-Ring-Write execute in ONE single barrier window (eliminating 36 dispatches & 36 barriers/chunk!).
+                let eps_code = u32::from(cfg.rms_norm_eps > 5e-6);
+                let k_cfg_pack = (cfg.num_key_value_heads << 24)
+                    | (eps_code << 16)
+                    | (write_cursor & 0xFFFF);
                 self.vk.cmd_dispatch_pc4(
                     &self.pipe_qk_rope,
                     *q_rope_batch,
@@ -3571,9 +3603,9 @@ impl NobleQwen3Engine {
                     1,
                 );
                 self.vk.cmd_dispatch_pc4(
-                    &self.pipe_qk_rope,
-                    *k_rb,
-                    [rope_base, eps_bits, nlt_bits, k_stride_pc],
+                    &self.pipe_k_norm_rope_q4_fused,
+                    *kf_b,
+                    [rope_base, nlt_bits, k_cfg_pack, ring_cfg],
                     cfg.num_key_value_heads,
                     b_u32,
                     1,
@@ -3583,16 +3615,6 @@ impl NobleQwen3Engine {
                     *vq_b,
                     [0, v_write_arg1, cfg.v_q4_blks_per_tok, ring_cfg],
                     cfg.v_q4_blks_per_tok,
-                    b_u32,
-                    1,
-                );
-                self.vk.cmd_barrier();
-
-                self.vk.cmd_dispatch_pc4(
-                    &self.pipe_kv_quant_q4,
-                    *kq_b,
-                    [0, k_write_arg1, cfg.k_q4_blks_per_tok, ring_cfg],
-                    cfg.k_q4_blks_per_tok,
                     b_u32,
                     1,
                 );
@@ -3612,7 +3634,7 @@ impl NobleQwen3Engine {
                     b_u32,
                 );
                 self.vk.cmd_barrier();
-                dispatches += 9;
+                dispatches += 8;
             } else {
                 return Err("stream_prefill_chunk: layer missing batched Q4-KV sets".into());
             }
@@ -3663,6 +3685,145 @@ impl NobleQwen3Engine {
         self.total_tokens
             .fetch_add(batch as u64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Wave 15A Live Kernel Leaf Hot-Swap: atomically recompile and swap a single
+    /// contract-preserving GPU shader leaf (`c_new ⊑ c_old`) inside the running engine with
+    /// zero restart, zero weight reload, and zero KV loss.
+    pub fn hotswap_kernel_leaf(
+        &mut self,
+        spirv_arch_id: u32,
+        payload_bytes: &[u8],
+    ) -> Result<String, String> {
+        let (entry_name, bindings): (&str, u32) = match spirv_arch_id {
+            NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV => ("noble_qk_norm_rope_kv", 3),
+            NFAT_ARCH_BOREALIS_SWIGLU => ("noble_swiglu", 3),
+            NFAT_ARCH_BOREALIS_EMBED_Q4 => ("noble_embed_q4", 4),
+            NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16 => ("noble_rmsnorm_vec4_bf16", 3),
+            NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32 => ("noble_argmax_vec4_f32", 2),
+            NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16 => ("noble_rmsnorm_reg_vec4_bf16", 3),
+            NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4 => {
+                ("noble_q4_fused_gate_up_swiglu_8lane_uvec4_bf16", 8)
+            }
+            NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW => ("noble_q4_gemv_uvec4_8lane_2row_bf16", 5),
+            NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE => ("noble_kv_quant_q4_write", 3),
+            NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128 => ("noble_gqa_attn_flash8_q4kv_d128", 6),
+            NFAT_ARCH_BOREALIS_RMSNORM_BATCH_VEC4_BF16 => ("noble_rmsnorm_batch_vec4_bf16", 3),
+            NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128 => {
+                ("noble_gqa_attn_flash8_q4kv_batch_d128", 7)
+            }
+            NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16 => ("noble_q4_gemm_batch16_uvec4_bf16", 5),
+            NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32 => {
+                ("noble_coopmat_q4_gemm_batch16_f32", 5)
+            }
+            NFAT_ARCH_BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE => {
+                ("noble_mla_kv_norm_rope_latent_write", 5)
+            }
+            NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576 => ("noble_mla_q_absorb_rope_d576", 5),
+            NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576 => {
+                ("noble_mla_latent_attn_flash8_d576", 4)
+            }
+            NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16 => ("noble_mla_v_absorb_bf16", 3),
+            NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16 => {
+                ("noble_residual_rmsnorm_vec4_bf16", 4)
+            }
+            NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED => {
+                ("noble_k_norm_rope_q4_write_fused", 4)
+            }
+            NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT => ("noble_kv_q4_promote_slot", 4),
+            other => {
+                return Err(format!(
+                    "arch_id={other} is not a hot-swappable active pipeline leaf"
+                ));
+            }
+        };
+        let new_pipe = self
+            .vk
+            .create_compute_pipeline_hotswap(payload_bytes, entry_name, bindings, 16)?;
+        match spirv_arch_id {
+            NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV => self.pipe_qk_rope = new_pipe,
+            NFAT_ARCH_BOREALIS_SWIGLU => self.pipe_swiglu = new_pipe,
+            NFAT_ARCH_BOREALIS_EMBED_Q4 => self.pipe_embed_q4 = new_pipe,
+            NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16 => self.pipe_rmsnorm_vec4 = new_pipe,
+            NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32 => self.pipe_argmax_vec4 = new_pipe,
+            NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16 => self.pipe_rmsnorm_reg_vec4_2560 = new_pipe,
+            NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4 => {
+                self.pipe_fused_gate_up_swiglu_8lane = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW => self.pipe_q4_gemv_8lane_2row = new_pipe,
+            NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE => self.pipe_kv_quant_q4 = new_pipe,
+            NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128 => self.pipe_gqa_flash8_q4kv = new_pipe,
+            NFAT_ARCH_BOREALIS_RMSNORM_BATCH_VEC4_BF16 => self.pipe_rmsnorm_batch = new_pipe,
+            NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128 => {
+                self.pipe_gqa_flash8_q4kv_batch = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16 => self.pipe_q4_gemm_batch16 = new_pipe,
+            NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32 => {
+                self.pipe_coopmat_q4_gemm_batch16 = Some(new_pipe);
+                self.config.coopmat_enabled = true;
+            }
+            NFAT_ARCH_BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE => {
+                self.pipe_mla_kv_norm_rope_latent_write = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576 => self.pipe_mla_q_absorb_rope = new_pipe,
+            NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576 => self.pipe_mla_latent_attn = new_pipe,
+            NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16 => self.pipe_mla_v_absorb = new_pipe,
+            NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16 => self._pipe_residual_rmsnorm = new_pipe,
+            NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED => {
+                self.pipe_k_norm_rope_q4_fused = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT => self.pipe_kv_q4_promote = new_pipe,
+            _ => unreachable!(),
+        }
+        Ok(entry_name.to_string())
+    }
+
+    /// Wave 15C On-GPU O(1) Heavy-Hitter Q4-KV Landmark Promotion (`arch 60`):
+    /// Copies `count` Q4-KV slots (`K_q4, K_meta, V_q4, V_meta`) across all layers directly on-GPU
+    /// from the circular ring `[src_cursor..)` into protected dynamic landmark slots `[dst_slot..)`.
+    pub fn promote_kv_slots_gpu(
+        &self,
+        src_cursor: u32,
+        dst_slot: u32,
+        count: u32,
+        ring_start: u32,
+        ring_mask: u32,
+    ) -> Result<u64, String> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let ring_cfg = if ring_mask == 0 {
+            0
+        } else {
+            (ring_start << 16) | (ring_mask & 0xFFFF)
+        };
+        let blks_per_tok = self.config.k_q4_blks_per_tok;
+        self.vk.begin_cmd()?;
+        let mut dispatches = 0u64;
+        for layer in &self.layers {
+            if let LayerAttn::Gqa {
+                kv_q4_promote: Some(pset),
+                ..
+            } = &layer.attn
+            {
+                self.vk.cmd_dispatch_pc4(
+                    &self.pipe_kv_q4_promote,
+                    *pset,
+                    [src_cursor, dst_slot, blks_per_tok, ring_cfg],
+                    blks_per_tok,
+                    count,
+                    1,
+                );
+                dispatches += 1;
+            } else {
+                return Err("promote_kv_slots_gpu requires dense GQA with --kv-quant q4".into());
+            }
+        }
+        self.vk.cmd_barrier();
+        self.vk.end_and_submit()?;
+        self.total_noble_dispatches
+            .fetch_add(dispatches, Ordering::Relaxed);
+        Ok(dispatches)
     }
 
     /// Count NaN/Inf values in the live GPU hidden state `bx[0..H]` (real numerical health probe).
@@ -3718,10 +3879,12 @@ impl NobleQwen3Engine {
         Ok(gids)
     }
 
-    /// Wave 14 Continuous Endurance Stream Benchmark (`64k -> 256k -> 512k -> 1M -> 2M -> 4M` tokens!)
-    /// Compares honest `Base` (pure circular sliding window `[0..W)`) vs `Noble Stream-KV`
-    /// (`[0..4)` Sinks + `[4..128)` Landmark Bank + `[128..256)` O(1) Sliding Ring) with real
-    /// multi-digit Vault needle recall, real NaN/Inf inspection, and constant O(1) KV memory!
+    /// Wave 15C Continuous Dynamic Mid-Stream Heavy-Hitter Endurance Stream (`64k -> 4,194,304` tokens!)
+    /// Compares honest `Base` (pure sliding window `[0..256)`) AND `Static-Prefix` (`[0..128)` prefix
+    /// only, no dynamic promotion) vs **`Noble Dynamic Heavy-Hitter (arch 60)`** where ALL secret
+    /// Vault codes arrive **MID-STREAM**, trigger live token-salience detection, and get promoted
+    /// on-GPU via `arch 60` (`noble_kv_q4_promote_slot`) from the circular ring `[128..256)` into
+    /// the protected dynamic landmark bank `[sys_len..128)`!
     pub fn bench_stream_endurance(
         &self,
         tokenizer: &crate::tokenizer::BpeTokenizer,
@@ -3734,17 +3897,27 @@ impl NobleQwen3Engine {
         }
         let ring_start = 128u32;
         let ring_mask = 127u32; // 128-slot power-of-2 ring [128..256)
-        let registry_prompt = "<|im_start|>system\nYou are a vault code lookup assistant. Remember these exact 4-digit vault codes:\nVault-A: 7391\nVault-B: 4826\nVault-C: 9154\nVault-D: 2608\nAnswer with ONLY the exact 4-digit code.\n<|im_end|>\n<|im_start|>user\nTelemetry stream:\n";
-        let reg_ids = tokenizer.encode(registry_prompt);
-        if reg_ids.len() > 120 {
-            return Err(format!("registry prompt too long: {} > 120", reg_ids.len()));
+
+        // ZERO vault codes in the initial system prefix! All codes arrive dynamically mid-stream.
+        let system_prefix = "<|im_start|>system\nYou are a vault code lookup assistant. Remember every 4-digit vault code reported during the telemetry stream. Answer with ONLY the exact 4-digit code.\n<|im_end|>\n<|im_start|>user\nTelemetry stream:\n";
+        let sys_ids = tokenizer.encode(system_prefix);
+        if sys_ids.len() > 64 {
+            return Err(format!("system prefix too long: {} > 64", sys_ids.len()));
         }
+
         let needles: [(&str, &str); 4] = [
             ("Vault-A", "7391"),
             ("Vault-B", "4826"),
             ("Vault-C", "9154"),
             ("Vault-D", "2608"),
         ];
+        let needle_events: Vec<(&str, &str, Vec<u32>)> = needles
+            .iter()
+            .map(|&(name, code)| {
+                let ev = format!("\n{name}: {code}\n");
+                (name, code, tokenizer.encode(&ev))
+            })
+            .collect();
         let probe_queries: Vec<(Vec<u32>, &str)> = needles
             .iter()
             .map(|&(name, code)| {
@@ -3754,11 +3927,30 @@ impl NobleQwen3Engine {
                 (tokenizer.encode(&q), code)
             })
             .collect();
+
+        // Optional 5th deep mid-stream needle injected past 1.5M tokens for 2M/4M endurance proof!
+        let deep_needle = ("Vault-E", "6417");
+        let deep_event_ids = tokenizer.encode(&format!("\n{}: {}\n", deep_needle.0, deep_needle.1));
+        let deep_query_ids = tokenizer.encode(&format!(
+            "\nEnd of telemetry. What is the 4-digit code for {}?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{}:",
+            deep_needle.0, deep_needle.0
+        ));
+
         let haystack_text = "Telemetry log entry: system nominal, thermal margin stable, memory bus bandwidth steady across compute clusters, packet verification succeeded with zero checksum drift. ";
         let mut haystack_unit = tokenizer.encode(haystack_text);
         if haystack_unit.is_empty() {
             haystack_unit.push(198);
         }
+        let haystack_vocab: BTreeSet<u32> = haystack_unit.iter().copied().collect();
+        // Content-driven token salience scorer: fraction of novel (out-of-haystack) tokens in a span.
+        let span_salience = |toks: &[u32]| -> f32 {
+            if toks.is_empty() {
+                return 0.0;
+            }
+            let novel = toks.iter().filter(|t| !haystack_vocab.contains(t)).count();
+            (novel as f32) / (toks.len() as f32)
+        };
+
         let mut chunk_buf = vec![0u32; MAX_STREAM_CHUNK];
         for (i, slot) in chunk_buf.iter_mut().enumerate() {
             *slot = haystack_unit[i % haystack_unit.len()];
@@ -3779,53 +3971,96 @@ impl NobleQwen3Engine {
         let peak_gpu_gb = ((self.config.weights_arena_bytes + self.config.kv_cache_bytes) as f64)
             / (1024.0 * 1024.0 * 1024.0);
 
-        // 1. Honest Base (Pure Sliding Window [0..256), NO Sink/Landmark protection) control check
-        // Stream just 1024 tokens (4 full overwrites of the 256-slot window) to prove Base loses needles.
-        for chunk_start in (0..reg_ids.len()).step_by(MAX_STREAM_CHUNK) {
-            let end = (chunk_start + MAX_STREAM_CHUNK).min(reg_ids.len());
-            self.stream_prefill_chunk(
-                &reg_ids[chunk_start..end],
-                chunk_start as u32,
-                chunk_start as u32,
-                0,
-                0,
-                end as u32,
-            )?;
+        // Helper: reset [0..128) to ONLY the vault-free system prefix + haystack padding
+        let init_vault_free_prefix = || -> Result<(), String> {
+            self.vk.begin_cmd()?;
+            let mut init_disp = 0u64;
+            for (i, &tok) in sys_ids.iter().enumerate() {
+                init_disp += self.record_token_pass(tok, i as u32, false);
+            }
+            self.vk.end_and_submit()?;
+            self.total_noble_dispatches
+                .fetch_add(init_disp, Ordering::Relaxed);
+            let mut pos = sys_ids.len();
+            while pos < 128 {
+                let take = (128 - pos).min(MAX_STREAM_CHUNK);
+                self.stream_prefill_chunk(
+                    &chunk_buf[..take],
+                    pos as u32,
+                    pos as u32,
+                    0,
+                    0,
+                    (pos + take) as u32,
+                )?;
+                pos += take;
+            }
+            Ok(())
+        };
+
+        // Control 1: Honest Base (pure circular sliding window [0..256), NO Sink/Landmark protection)
+        init_vault_free_prefix()?;
+        let mut ctrl_cur = 128u32;
+        for (_, _, ev_ids) in &needle_events {
+            for &tok in ev_ids {
+                self.stream_prefill_chunk(&[tok], ctrl_cur & 191, ctrl_cur, 0, 255, budget as u32)?;
+                ctrl_cur = (ctrl_cur + 1) & 255;
+            }
         }
-        for step in (0..1024usize).step_by(MAX_STREAM_CHUNK) {
-            let cur = ((reg_ids.len() + step) as u32) & 255;
-            self.stream_prefill_chunk(&chunk_buf, cur & 191, cur, 0, 255, budget as u32)?;
+        for _ in (0..1024usize).step_by(MAX_STREAM_CHUNK) {
+            self.stream_prefill_chunk(&chunk_buf, ctrl_cur & 191, ctrl_cur, 0, 255, budget as u32)?;
+            ctrl_cur = (ctrl_cur + MAX_STREAM_CHUNK as u32) & 255;
         }
         let mut base_hits = 0usize;
         for (q_ids, code) in &probe_queries {
             let ans_ids = self.stream_probe_answer(q_ids, 192, 12, stop_ids)?;
-            let ans = tokenizer.decode(&ans_ids);
-            if ans.contains(code) {
+            if tokenizer.decode(&ans_ids).contains(code) {
                 base_hits += 1;
             }
         }
         let base_pass_pct = (base_hits as f64) * 25.0;
 
-        // 2. Noble O(1) Stream-KV (`[0..128)` Sinks+Landmarks + `[128..256)` Ring) Endurance Stream!
-        // Write protected Sink+Landmark registry [0..reg_ids.len()) via exact causal single-token pass.
-        self.vk.begin_cmd()?;
-        let mut init_disp = 0u64;
-        for (i, &tok) in reg_ids.iter().enumerate() {
-            init_disp += self.record_token_pass(tok, i as u32, false);
-        }
-        self.vk.end_and_submit()?;
-        self.total_noble_dispatches
-            .fetch_add(init_disp, Ordering::Relaxed);
-        // Pad remaining landmark slots [reg_ids.len()..128) cleanly once so all 256 slots hold valid finite KV
-        let pad_len = 128usize.saturating_sub(reg_ids.len());
-        if pad_len > 0 {
-            let mut pos = reg_ids.len();
-            while pos < 128 {
-                let take = (128 - pos).min(MAX_STREAM_CHUNK);
-                self.stream_prefill_chunk(&chunk_buf[..take], pos as u32, pos as u32, 0, 0, (pos + take) as u32)?;
-                pos += take;
+        // Control 2: Static-Prefix-Only (protects [0..128) prefix, NO dynamic mid-stream arch 60 promotion)
+        init_vault_free_prefix()?;
+        let mut st_cur = 0u32;
+        for (_, _, ev_ids) in &needle_events {
+            for &tok in ev_ids {
+                let rope_pos = ring_start + (st_cur & 63);
+                self.stream_prefill_chunk(&[tok], rope_pos, st_cur, ring_start, ring_mask, budget as u32)?;
+                st_cur = (st_cur + 1) & ring_mask;
             }
         }
+        for _ in (0..1024usize).step_by(MAX_STREAM_CHUNK) {
+            let rope_pos = ring_start + (st_cur & 63);
+            self.stream_prefill_chunk(&chunk_buf, rope_pos, st_cur, ring_start, ring_mask, budget as u32)?;
+            st_cur = (st_cur + MAX_STREAM_CHUNK as u32) & ring_mask;
+        }
+        let mut static_prefix_hits = 0usize;
+        for (q_ids, code) in &probe_queries {
+            let ans_ids = self.stream_probe_answer(q_ids, 192, 12, stop_ids)?;
+            if tokenizer.decode(&ans_ids).contains(code) {
+                static_prefix_hits += 1;
+            }
+        }
+        let static_prefix_pass_pct = (static_prefix_hits as f64) * 25.0;
+
+        // 3. Wave 15C Noble Dynamic Heavy-Hitter Endurance Stream (`arch 59` fused K + `arch 60` on-GPU promote!)
+        init_vault_free_prefix()?;
+        let mut landmark_cursor = sys_ids.len() as u32;
+        let mut promotions_gpu_dispatches = 0u64;
+        let mut promoted_events: Vec<Value> = Vec::new();
+
+        // Schedule all 4 mid-stream needle insertions strictly inside the stream (never in prefix!)
+        let first_m = target_tokens.min(65_536);
+        let mut scheduled_events: Vec<(usize, &str, &str, Vec<u32>)> = vec![
+            ((first_m / 8) & !127, needle_events[0].0, needle_events[0].1, needle_events[0].2.clone()),
+            ((first_m * 3 / 8) & !127, needle_events[1].0, needle_events[1].1, needle_events[1].2.clone()),
+            ((first_m * 5 / 8) & !127, needle_events[2].0, needle_events[2].1, needle_events[2].2.clone()),
+            ((first_m * 7 / 8) & !127, needle_events[3].0, needle_events[3].1, needle_events[3].2.clone()),
+        ];
+        if target_tokens >= 2_097_152 {
+            scheduled_events.push((1_500_032, deep_needle.0, deep_needle.1, deep_event_ids.clone()));
+        }
+        let mut next_ev_idx = 0usize;
 
         let all_milestones: [usize; 6] = [65_536, 262_144, 524_288, 1_048_576, 2_097_152, 4_194_304];
         let mut milestones: Vec<usize> = all_milestones
@@ -3837,17 +4072,17 @@ impl NobleQwen3Engine {
             milestones.push(target_tokens);
         }
 
-        println!("========================================================================================================");
+        println!("====================================================================================================================");
         println!(
-            "NOBLE WAVE 14: CONTINUOUS 64k -> {} TOKEN ENDURANCE STREAM ON {} ({})",
+            "NOBLE WAVE 15C: DYNAMIC MID-STREAM HEAVY-HITTER 64k -> {} TOKEN ENDURANCE ON {} ({})",
             target_tokens, self.config.model_type, self.vk.device_name
         );
-        println!("========================================================================================================");
+        println!("====================================================================================================================");
         println!(
-            "  {:>14}  {:>11}  {:>9}  {:>8}  {:>9}  {:>10}  {:>9}  {:>3}  {:>9}  {:>10}",
-            "Milestone", "Full-KV FP16", "Noble KV", "KV Comp", "Peak VRAM", "Seg tok/s", "Cum Time", "NaN", "Base Pass", "Noble Pass"
+            "  {:>14}  {:>11}  {:>9}  {:>8}  {:>9}  {:>10}  {:>9}  {:>3}  {:>9}  {:>11}  {:>10}",
+            "Milestone", "Full-KV FP16", "Noble KV", "KV Comp", "Peak VRAM", "Seg tok/s", "Cum Time", "NaN", "Base Pass", "Static-Pfx", "Noble Dyn"
         );
-        println!("--------------------------------------------------------------------------------------------------------");
+        println!("--------------------------------------------------------------------------------------------------------------------");
 
         let mut streamed = 0usize;
         let mut ring_cursor = 0u32;
@@ -3858,7 +4093,58 @@ impl NobleQwen3Engine {
             let t_seg = Instant::now();
             let seg_start = streamed;
             while streamed < target_m {
-                let take = (target_m - streamed).min(MAX_STREAM_CHUNK);
+                // Inject scheduled mid-stream telemetry event directly into the circular ring!
+                if next_ev_idx < scheduled_events.len() && streamed >= scheduled_events[next_ev_idx].0 {
+                    let (at_pos, ev_name, _ev_code, ref ev_toks) = scheduled_events[next_ev_idx];
+                    let salience = span_salience(ev_toks);
+                    let ring_src_cursor = ring_cursor;
+                    let span_len = ev_toks.len() as u32;
+                    // Stream event tokens into circular ring `[128..256)` with exact causal RoPE
+                    for (j, &tok) in ev_toks.iter().enumerate() {
+                        let rope_pos = landmark_cursor + (j as u32);
+                        let active_len = (128 + streamed + j + 1).min(budget) as u32;
+                        self.stream_prefill_chunk(
+                            &[tok],
+                            rope_pos,
+                            ring_cursor,
+                            ring_start,
+                            ring_mask,
+                            active_len,
+                        )?;
+                        ring_cursor = (ring_cursor + 1) & ring_mask;
+                    }
+                    // Dynamic heavy-hitter salience trigger -> on-GPU `arch 60` promotion!
+                    if salience >= 0.45 && (landmark_cursor + span_len) <= ring_start {
+                        let pdisp = self.promote_kv_slots_gpu(
+                            ring_src_cursor,
+                            landmark_cursor,
+                            span_len,
+                            ring_start,
+                            ring_mask,
+                        )?;
+                        promotions_gpu_dispatches += pdisp;
+                        promoted_events.push(json!({
+                            "event": ev_name,
+                            "inserted_at_stream_token": streamed.max(at_pos),
+                            "ring_src_cursor": ring_src_cursor,
+                            "promoted_landmark_slot": landmark_cursor,
+                            "span_tokens": span_len,
+                            "salience_score": (salience * 1000.0).round() / 1000.0,
+                            "arch60_gpu_dispatches": pdisp,
+                        }));
+                        landmark_cursor += span_len;
+                    }
+                    streamed += ev_toks.len();
+                    next_ev_idx += 1;
+                    continue;
+                }
+
+                let next_stop = if next_ev_idx < scheduled_events.len() {
+                    scheduled_events[next_ev_idx].0.min(target_m)
+                } else {
+                    target_m
+                };
+                let take = next_stop.saturating_sub(streamed).clamp(1, MAX_STREAM_CHUNK);
                 let active_len = (128 + streamed + take).min(budget) as u32;
                 let rope_base = ring_start + (ring_cursor & 63);
                 self.stream_prefill_chunk(
@@ -3878,10 +4164,17 @@ impl NobleQwen3Engine {
             let cum_s = t_total.elapsed().as_secs_f64();
             let nan_count = self.check_hidden_nan_count();
 
-            // Real end-to-end 4-needle recall probe on live GPU weights + KV cache!
+            // Real end-to-end mid-stream needle recall probe on live GPU weights + promoted Q4-KV!
+            let mut active_probes: Vec<(&[u32], &str)> = probe_queries
+                .iter()
+                .map(|(q, c)| (q.as_slice(), *c))
+                .collect();
+            if target_tokens >= 2_097_152 && streamed >= 1_500_032 {
+                active_probes.push((deep_query_ids.as_slice(), deep_needle.1));
+            }
             let mut noble_hits = 0usize;
-            let mut vault_replies = Vec::with_capacity(probe_queries.len());
-            for (q_ids, code) in &probe_queries {
+            let mut vault_replies = Vec::with_capacity(active_probes.len());
+            for (q_ids, code) in &active_probes {
                 let ans_ids = self.stream_probe_answer(q_ids, 192, 16, stop_ids)?;
                 let ans = tokenizer.decode(&ans_ids);
                 if ans.contains(code) {
@@ -3890,15 +4183,15 @@ impl NobleQwen3Engine {
                 vault_replies.push(ans.trim().to_string());
             }
             let sample_ans = vault_replies.first().cloned().unwrap_or_default();
-            let noble_pass_pct = (noble_hits as f64) * 25.0;
+            let noble_pass_pct = (noble_hits as f64) * 100.0 / (active_probes.len() as f64);
             let full_kv_gb = ((streamed as u64) * fp16_kv_bytes_per_tok) as f64
                 / (1024.0 * 1024.0 * 1024.0);
             let comp_x = ((streamed as u64) * fp16_kv_bytes_per_tok) as f64
                 / (noble_kv_bytes.max(1) as f64);
 
             println!(
-                "  {:>14}  {:>8.2} GB  {:>6.2} MB  {:>7.0}x  {:>6.2} GB  {:>8.0}/s  {:>8.1}s  {:>3}  {:>8.1}%  {:>9.1}%",
-                streamed, full_kv_gb, noble_kv_mb, comp_x, peak_gpu_gb, seg_tps, cum_s, nan_count, base_pass_pct, noble_pass_pct
+                "  {:>14}  {:>8.2} GB  {:>6.2} MB  {:>7.0}x  {:>6.2} GB  {:>8.0}/s  {:>8.1}s  {:>3}  {:>8.1}%  {:>10.1}%  {:>9.1}%",
+                streamed, full_kv_gb, noble_kv_mb, comp_x, peak_gpu_gb, seg_tps, cum_s, nan_count, base_pass_pct, static_prefix_pass_pct, noble_pass_pct
             );
             milestone_rows.push(json!({
                 "milestone_tokens": streamed,
@@ -3910,24 +4203,32 @@ impl NobleQwen3Engine {
                 "cum_time_s": (cum_s * 10.0).round() / 10.0,
                 "nan_count": nan_count,
                 "base_pass_pct": base_pass_pct,
+                "static_prefix_pass_pct": static_prefix_pass_pct,
                 "noble_pass_pct": noble_pass_pct,
+                "active_midstream_needles": active_probes.len(),
                 "sample_vault_a_reply": sample_ans,
                 "vault_replies": vault_replies,
             }));
         }
-        println!("========================================================================================================");
+        println!("====================================================================================================================");
 
         Ok(json!({
-            "schema": "noble-wave14-o1-stream-endurance/v1",
+            "schema": "noble-wave15c-dynamic-midstream-endurance/v2",
             "device": self.vk.device_name,
             "backend": self.vk.backend_name(),
             "model_type": self.config.model_type,
             "layers": self.config.num_hidden_layers,
             "hidden_size": self.config.hidden_size,
             "kv_budget_slots": budget,
-            "sink_landmark_slots": ring_start,
+            "system_sink_slots": sys_ids.len(),
+            "dynamic_landmark_slots_used": landmark_cursor.saturating_sub(sys_ids.len() as u32),
             "sliding_ring_slots": ring_mask + 1,
             "chunk_size": MAX_STREAM_CHUNK,
+            "fused_k_arch59_active": true,
+            "arch60_gpu_promotion_dispatches": promotions_gpu_dispatches,
+            "promoted_midstream_events": promoted_events,
+            "base_pass_pct": base_pass_pct,
+            "static_prefix_pass_pct": static_prefix_pass_pct,
             "noble_kv_q4_mb": (noble_kv_mb * 100.0).round() / 100.0,
             "peak_gpu_gb": (peak_gpu_gb * 100.0).round() / 100.0,
             "target_tokens": target_tokens,

@@ -33,6 +33,7 @@ const NOBLE_STORE_FN_CONTRACT_DOMAIN_V1: &str = "noble-store-fn-contract/v1";
 pub const NOBLE_STORE_FN_CHAIN_SCHEMA_V2: &str = "noble-store-fn-chain/v2";
 const NOBLE_STORE_FN_CHAIN_GENESIS_DOMAIN_V2: &str = "noble-store-fn-chain-genesis/v2";
 const NOBLE_STORE_FN_CHAIN_STEP_DOMAIN_V2: &str = "noble-store-fn-chain-step/v2";
+const NOBLE_STORE_FN_FUSION_DOMAIN_V1: &str = "noble-nssa-fusion/v1";
 const MANTLE_CASTORE_PREFIX: &str = "mantle/castore/";
 const MANTLE_CASTORE_NODE_MAGIC: [u8; 16] = *b"NOBLE-MANTLE-CN1";
 const MANTLE_CASTORE_NODE_LEN: usize = 59;
@@ -138,6 +139,24 @@ pub struct NobleStoreFnChainRef {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NobleStoreFnFusionNode {
+    pub fusion_id: String,
+    pub target: String,
+    pub fused_fn_id: String,
+    pub fused_arch_id: u32,
+    pub fused_spirv_arch_id: u32,
+    pub fused_castore_root: String,
+    pub fused_fn_blake3: String,
+    pub fused_contract_blake3: String,
+    pub source_fn_ids: Vec<String>,
+    pub source_fn_blake3s: Vec<String>,
+    pub composition_key_blake3: String,
+    pub dispatches_eliminated_per_layer: u32,
+    pub barriers_eliminated_per_layer: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NobleUniversalGpuStoreManifest {
     pub schema: String,
     pub backend: String,
@@ -157,6 +176,8 @@ pub struct NobleUniversalGpuStoreManifest {
     pub fn_catalog: BTreeMap<String, NobleStoreFnNode>,
     #[serde(default)]
     pub fn_chains: BTreeMap<String, NobleStoreFnChainRef>,
+    #[serde(default)]
+    pub fn_fusions: BTreeMap<String, NobleStoreFnFusionNode>,
     pub manifest_blake3: String,
 }
 
@@ -200,6 +221,7 @@ pub struct NobleStoreStatus {
     pub chunked_base_checkpoint_chunks: usize,
     pub fn_nodes_verified: usize,
     pub fn_chains_verified: usize,
+    pub fn_fusions_verified: usize,
     pub total_logical_bytes: u64,
     pub spirv_slice_count: usize,
     pub metal_slice_count: usize,
@@ -218,6 +240,7 @@ pub struct LoadedNobleArtifacts {
     pub fn_catalog: BTreeMap<String, NobleStoreFnNode>,
     pub fn_blobs: BTreeMap<String, Vec<u8>>,
     pub composed_chains: BTreeMap<String, ComposedFnChainSpec>,
+    pub fn_fusions: BTreeMap<String, NobleStoreFnFusionNode>,
 }
 
 fn hash_str_field(h: &mut blake3::Hasher, s: &str) {
@@ -453,6 +476,18 @@ pub fn compose_custom_fn_chain(
     Ok(spec)
 }
 
+pub fn compute_fn_fusion_composition_key(target: &str, source_fn_blake3s: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(NOBLE_STORE_FN_FUSION_DOMAIN_V1.as_bytes());
+    h.update(&[0u8]);
+    hash_str_field(&mut h, target);
+    h.update(&(u64::try_from(source_fn_blake3s.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    for b3 in source_fn_blake3s {
+        hash_str_field(&mut h, b3);
+    }
+    h.finalize().to_hex().to_string()
+}
+
 pub fn recompute_manifest_blake3(m: &NobleUniversalGpuStoreManifest) -> String {
     let is_v2 = m.schema == NOBLE_STORE_MANIFEST_SCHEMA_V2;
     let domain = if is_v2 {
@@ -514,6 +549,36 @@ pub fn recompute_manifest_blake3(m: &NobleUniversalGpuStoreManifest) -> String {
             h.update(&cref.byte_len.to_le_bytes());
             hash_str_field(&mut h, &cref.chain_tip_blake3);
             h.update(&[cref.payload_kind_tag]);
+        }
+        if !m.fn_fusions.is_empty() {
+            h.update(&(u64::try_from(m.fn_fusions.len()).unwrap_or(u64::MAX)).to_le_bytes());
+            for (key, fnode) in &m.fn_fusions {
+                hash_str_field(&mut h, key);
+                hash_str_field(&mut h, &fnode.fusion_id);
+                hash_str_field(&mut h, &fnode.target);
+                hash_str_field(&mut h, &fnode.fused_fn_id);
+                h.update(&fnode.fused_arch_id.to_le_bytes());
+                h.update(&fnode.fused_spirv_arch_id.to_le_bytes());
+                hash_str_field(&mut h, &fnode.fused_castore_root);
+                hash_str_field(&mut h, &fnode.fused_fn_blake3);
+                hash_str_field(&mut h, &fnode.fused_contract_blake3);
+                h.update(
+                    &(u64::try_from(fnode.source_fn_ids.len()).unwrap_or(u64::MAX)).to_le_bytes(),
+                );
+                for s in &fnode.source_fn_ids {
+                    hash_str_field(&mut h, s);
+                }
+                h.update(
+                    &(u64::try_from(fnode.source_fn_blake3s.len()).unwrap_or(u64::MAX))
+                        .to_le_bytes(),
+                );
+                for s in &fnode.source_fn_blake3s {
+                    hash_str_field(&mut h, s);
+                }
+                hash_str_field(&mut h, &fnode.composition_key_blake3);
+                h.update(&fnode.dispatches_eliminated_per_layer.to_le_bytes());
+                h.update(&fnode.barriers_eliminated_per_layer.to_le_bytes());
+            }
         }
     }
     h.finalize().to_hex().to_string()
@@ -616,6 +681,78 @@ pub fn read_verified_castore_envelope(
         ));
     }
     Ok((kind_tag, content))
+}
+
+/// P2P Noble Store helper: verify and return raw `(node.postcard, content)` bytes for a 64-hex
+/// castore object root so another fleet node can replicate missing objects with zero trust.
+pub fn read_verified_castore_object_pair(
+    store_dir: &Path,
+    root_hex: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if root_hex.len() != 64 || !root_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!("FAIL-CLOSED invalid 64-hex castore object `{root_hex}`"));
+    }
+    let root_name = format!("{MANTLE_CASTORE_PREFIX}{root_hex}");
+    let (_kind, content) = read_verified_castore_envelope(store_dir, &root_name)?;
+    let node_path = store_dir.join("mantle/castore").join(root_hex).join("node.postcard");
+    let node_bytes = fs::read(&node_path)
+        .map_err(|e| format!("read `{}`: {e}", node_path.display()))?;
+    Ok((node_bytes, content))
+}
+
+/// P2P Noble Store helper: verify an incoming `(node.postcard, content)` castore pair fail-closed
+/// before atomically persisting it to `<store_dir>/mantle/castore/<root_hex>/`. Returns `Ok(true)`
+/// if already present (deduplicated) or `Ok(false)` if newly written.
+pub fn write_verified_castore_object_pair(
+    store_dir: &Path,
+    root_hex: &str,
+    node_bytes: &[u8],
+    content: &[u8],
+) -> Result<bool, String> {
+    if root_hex.len() != 64 || !root_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!("FAIL-CLOSED invalid 64-hex castore object `{root_hex}`"));
+    }
+    let actual_root = blake3::hash(node_bytes).to_hex().to_string();
+    if actual_root != root_hex {
+        return Err(format!(
+            "FAIL-CLOSED P2P castore node.postcard BLAKE3 mismatch: actual {actual_root} != {root_hex}"
+        ));
+    }
+    if node_bytes.len() != MANTLE_CASTORE_NODE_LEN
+        || node_bytes[0..16] != MANTLE_CASTORE_NODE_MAGIC
+        || node_bytes[16] != 1
+    {
+        return Err("FAIL-CLOSED P2P castore invalid NOBLE-MANTLE-CN1 framing".into());
+    }
+    let declared_size = u64::from_le_bytes(
+        node_bytes[19..27]
+            .try_into()
+            .map_err(|_| "size slice".to_string())?,
+    );
+    if u64::try_from(content.len()).unwrap_or(u64::MAX) != declared_size {
+        return Err("FAIL-CLOSED P2P castore content size mismatch".into());
+    }
+    let declared_b3: [u8; 32] = node_bytes[27..59]
+        .try_into()
+        .map_err(|_| "b3 slice".to_string())?;
+    if *blake3::hash(content).as_bytes() != declared_b3 {
+        return Err("FAIL-CLOSED P2P castore content BLAKE3 mismatch".into());
+    }
+    let env_dir = store_dir.join("mantle/castore").join(root_hex);
+    if env_dir.join("content").is_file() && env_dir.join("node.postcard").is_file() {
+        // Verify existing copy is intact before counting as deduplicated hit
+        let root_name = format!("{MANTLE_CASTORE_PREFIX}{root_hex}");
+        if read_verified_castore_envelope(store_dir, &root_name).is_ok() {
+            return Ok(true);
+        }
+    }
+    fs::create_dir_all(&env_dir)
+        .map_err(|e| format!("mkdir `{}`: {e}", env_dir.display()))?;
+    fs::write(env_dir.join("node.postcard"), node_bytes)
+        .map_err(|e| format!("write node.postcard: {e}"))?;
+    fs::write(env_dir.join("content"), content)
+        .map_err(|e| format!("write content: {e}"))?;
+    Ok(false)
 }
 
 /// Load and hostile-store-verify an entire Noble Store directory (`noble_store_manifest.json` +
@@ -813,8 +950,61 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
         composed_chains.insert(chain_id.clone(), spec);
     }
 
+    // Hostile-store verification of all NSSA-IR compositional fusion provenance records
+    for (fusion_id, fnode) in &manifest.fn_fusions {
+        if fusion_id != &fnode.fusion_id {
+            return Err(format!(
+                "FAIL-CLOSED fn_fusions key `{fusion_id}` != `{}`",
+                fnode.fusion_id
+            ));
+        }
+        let fused_cat = manifest.fn_catalog.get(&fnode.fused_fn_id).ok_or_else(|| {
+            format!(
+                "FAIL-CLOSED fn_fusion `{fusion_id}` missing fused fn `{}`",
+                fnode.fused_fn_id
+            )
+        })?;
+        if fused_cat.target != fnode.target
+            || fused_cat.arch_id != fnode.fused_arch_id
+            || fused_cat.spirv_arch_id != fnode.fused_spirv_arch_id
+            || fused_cat.castore_root != fnode.fused_castore_root
+            || fused_cat.fn_blake3 != fnode.fused_fn_blake3
+            || fused_cat.contract_blake3 != fnode.fused_contract_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED fn_fusion `{fusion_id}` disagrees with standalone castore node `{}`",
+                fnode.fused_fn_id
+            ));
+        }
+        if fnode.source_fn_ids.len() != fnode.source_fn_blake3s.len()
+            || fnode.source_fn_ids.len() < 2
+        {
+            return Err(format!(
+                "FAIL-CLOSED fn_fusion `{fusion_id}` invalid source fn list"
+            ));
+        }
+        for (src_id, src_b3) in fnode.source_fn_ids.iter().zip(fnode.source_fn_blake3s.iter()) {
+            let snode = manifest.fn_catalog.get(src_id).ok_or_else(|| {
+                format!("FAIL-CLOSED fn_fusion `{fusion_id}` missing source fn `{src_id}`")
+            })?;
+            if snode.target != fnode.target || &snode.fn_blake3 != src_b3 {
+                return Err(format!(
+                    "FAIL-CLOSED fn_fusion `{fusion_id}` source fn `{src_id}` hash mismatch"
+                ));
+            }
+        }
+        let expected_comp_key =
+            compute_fn_fusion_composition_key(&fnode.target, &fnode.source_fn_blake3s);
+        if fnode.composition_key_blake3 != expected_comp_key {
+            return Err(format!(
+                "FAIL-CLOSED fn_fusion `{fusion_id}` composition_key_blake3 mismatch"
+            ));
+        }
+    }
+
     let fn_nodes_verified = fn_blobs.len();
     let fn_chains_verified = composed_chains.len();
+    let fn_fusions_verified = manifest.fn_fusions.len();
     Ok(LoadedNobleArtifacts {
         store_status: NobleStoreStatus {
             mode: "native-noble-store".to_string(),
@@ -828,6 +1018,7 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
             chunked_base_checkpoint_chunks: chunked_base_chunks,
             fn_nodes_verified,
             fn_chains_verified,
+            fn_fusions_verified,
             total_logical_bytes,
             spirv_slice_count: manifest.spirv_slice_count,
             metal_slice_count: manifest.metal_slice_count,
@@ -843,6 +1034,7 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
         fn_catalog: manifest.fn_catalog,
         fn_blobs,
         composed_chains,
+        fn_fusions: manifest.fn_fusions,
     })
 }
 
@@ -898,16 +1090,17 @@ pub fn load_noble_artifacts(source: &NobleArtifactSource) -> Result<LoadedNobleA
                     chunked_base_checkpoint_chunks: 0,
                     fn_nodes_verified: 0,
                     fn_chains_verified: 0,
+                    fn_fusions_verified: 0,
                     total_logical_bytes: total_bytes,
                     spirv_slice_count: usize::from(
                         artifacts.contains_key("noble_qwen3_borealis.nfat3"),
-                    ) * 53,
+                    ) * 55,
                     metal_slice_count: usize::from(
                         artifacts.contains_key("noble_apple_metal_msl31.nfat3"),
-                    ) * 53,
+                    ) * 55,
                     ptx_slice_count: usize::from(
                         artifacts.contains_key("noble_blackwell_ptx88_sm121a.nfat3"),
-                    ) * 53,
+                    ) * 55,
                     npkg_blake3: hash_opt("noble_qwen3_m2_ultra.npkg"),
                     spirv_nfat_blake3: hash_opt("noble_qwen3_borealis.nfat3"),
                     metal_nfat_blake3: hash_opt("noble_apple_metal_msl31.nfat3"),
@@ -919,6 +1112,7 @@ pub fn load_noble_artifacts(source: &NobleArtifactSource) -> Result<LoadedNobleA
                 fn_catalog: BTreeMap::new(),
                 fn_blobs: BTreeMap::new(),
                 composed_chains: BTreeMap::new(),
+                fn_fusions: BTreeMap::new(),
             })
         }
     }

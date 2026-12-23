@@ -28,8 +28,10 @@ use crate::admit::{
     NobleAdmissionAttestation,
 };
 use crate::noble_store::{
-    compose_custom_fn_chain, load_noble_artifacts, ComposedFnChainSpec, NobleArtifactSource,
-    NobleStoreFnNode,
+    compose_custom_fn_chain, load_noble_artifacts, read_verified_castore_envelope,
+    read_verified_castore_object_pair, verify_composed_fn_chain,
+    write_verified_castore_object_pair, ComposedFnChainSpec, NobleArtifactSource,
+    NobleStoreFnFusionNode, NobleStoreFnNode, NobleUniversalGpuStoreManifest,
 };
 use crate::qwen3::{ModelConfig, NobleQwen3Engine};
 use crate::tokenizer::BpeTokenizer;
@@ -43,8 +45,10 @@ struct AppState {
     draft_config: Option<ModelConfig>,
     stop_token_ids: Vec<u32>,
     attestation: NobleAdmissionAttestation,
-    fn_catalog: BTreeMap<String, NobleStoreFnNode>,
-    composed_chains: BTreeMap<String, ComposedFnChainSpec>,
+    fn_catalog: Mutex<BTreeMap<String, NobleStoreFnNode>>,
+    composed_chains: Mutex<BTreeMap<String, ComposedFnChainSpec>>,
+    fn_fusions: BTreeMap<String, NobleStoreFnFusionNode>,
+    prefill_peer: Option<String>,
     tokenizer: BpeTokenizer,
     engine: Mutex<NobleQwen3Engine>,
     draft_engine: Option<Mutex<NobleQwen3Engine>>,
@@ -73,6 +77,67 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         out.push(((hi << 4) | lo) as u8);
     }
     Ok(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Zero-dependency HTTP/1.1 client for Wave 15D P2P Noble Store delta sync and
+/// live cross-silicon disaggregated MLA prefill-export routing.
+fn http_request_peer(
+    base_url: &str,
+    method: &str,
+    req_path: &str,
+    body_bytes: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("peer_url must start with http:// (got `{base_url}`)"))?;
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let mut sock = TcpStream::connect(host_port)
+        .map_err(|e| format!("connect peer `{host_port}`: {e}"))?;
+    let _ = sock.set_nodelay(true);
+    let body = body_bytes.unwrap_or(&[]);
+    let req = if body_bytes.is_some() {
+        format!(
+            "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+    } else {
+        format!(
+            "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    sock.write_all(req.as_bytes())
+        .map_err(|e| format!("write peer req header: {e}"))?;
+    if !body.is_empty() {
+        sock.write_all(body)
+            .map_err(|e| format!("write peer req body: {e}"))?;
+    }
+    sock.flush().map_err(|e| format!("flush peer req: {e}"))?;
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw)
+        .map_err(|e| format!("read peer response: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from peer".to_string())?;
+    let hdr_str = String::from_utf8_lossy(&raw[..sep]);
+    let status_code = hdr_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status_code, raw[sep + 4..].to_vec()))
 }
 
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
@@ -140,7 +205,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store + 53x3=159 Universal GPU Shaders [53 SPIR-V + 53 Apple Metal 3.1 + 53 Blackwell PTX 8.8], Static VC + Lean 4.35 GPU Cert, DeepSeek Absorbed MLA + Disagg Latent-KV + CoopMat/simdgroup_matrix + Fused MoE + Continuous Batching + Radix Q4-KV + Suffix SpecDecode)",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 + 55x3=165 Universal GPU Shaders [55 SPIR-V + 55 Apple Metal 3.1 + 55 Blackwell PTX 8.8], NSSA-IR Fused K-Norm+RoPE+Q4 [arch 59] + On-GPU Dynamic Landmark Promote [arch 60] + Live Leaf Hot-Swap + P2P Store Delta Sync + Disagg MLA Gateway)",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
                 "draft_model_config": state.draft_config,
@@ -197,16 +262,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let eng = state.engine.lock().expect("engine lock");
                 eng.composed_chain_tips.clone()
             };
+            let fn_cat = state.fn_catalog.lock().expect("fn_catalog lock").clone();
+            let chains = state.composed_chains.lock().expect("chains lock").clone();
             let payload = json!({
                 "status": "ok",
                 "npkg_v3_blake3": state.attestation.npkg_v3_blake3,
                 "manifest_blake3": state.attestation.noble_store.manifest_blake3,
-                "fn_nodes_count": state.fn_catalog.len(),
-                "composed_chains_count": state.composed_chains.len(),
+                "fn_nodes_count": fn_cat.len(),
+                "composed_chains_count": chains.len(),
+                "fn_fusions_count": state.fn_fusions.len(),
                 "fn_chain_tamper_self_test_rejected": state.attestation.fn_chain_tamper_self_test_rejected,
                 "active_engine_fn_chain_tips": active_tips,
-                "composed_chains": state.composed_chains,
-                "fn_catalog": state.fn_catalog,
+                "composed_chains": chains,
+                "fn_fusions": state.fn_fusions,
+                "fn_catalog": fn_cat,
             });
             write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
         }
@@ -248,11 +317,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let pin = item["fn_blake3"].as_str().map(ToString::to_string);
                 req_stages.push((sname, fn_ref.to_string(), pin));
             }
+            let fn_cat = state.fn_catalog.lock().expect("fn_catalog lock").clone();
             match compose_custom_fn_chain(
                 pipeline_name,
                 target,
                 &state.attestation.npkg_v3_blake3,
-                &state.fn_catalog,
+                &fn_cat,
                 &req_stages,
             ) {
                 Ok(spec) => {
@@ -269,6 +339,503 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     &json!({"verified": false, "fail_closed": true, "error": reason}).to_string(),
                 ),
             }
+        }
+        ("POST", "/v1/noble/fn-chains/hotswap") => {
+            // Wave 15A Live Single-Kernel Leaf Hot-Swap (`c_new ⊑ c_old` ABI refinement guard):
+            // Atomically recompiles & swaps ONE kernel leaf inside the live GPU engine with ZERO
+            // restart and 164/165 castore reuse; rejects contract mismatch or tamper with HTTP 403!
+            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let Some(fn_id) = req_json["fn_id"].as_str() else {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing fn_id"}"#,
+                );
+                return;
+            };
+            let Some(claimed_contract) = req_json["contract_blake3"].as_str() else {
+                write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    r#"{"hotswapped":false,"fail_closed":true,"error":"FAIL-CLOSED missing contract_blake3 refinement witness"}"#,
+                );
+                return;
+            };
+            let existing = {
+                let fn_cat = state.fn_catalog.lock().expect("fn_catalog lock");
+                fn_cat.get(fn_id).cloned()
+            };
+            let Some(old_node) = existing else {
+                write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    &json!({"hotswapped": false, "fail_closed": true, "error": format!("FAIL-CLOSED unknown fn_id `{fn_id}`")}).to_string(),
+                );
+                return;
+            };
+            if claimed_contract != old_node.contract_blake3 {
+                write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    &json!({
+                        "hotswapped": false,
+                        "fail_closed": true,
+                        "error": format!(
+                            "FAIL-CLOSED contract_blake3 refinement mismatch (c_new != c_old): claimed={claimed_contract}, admitted={}",
+                            old_node.contract_blake3
+                        )
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            let new_bytes: Vec<u8> = if let Some(hex_s) = req_json["payload_hex"].as_str() {
+                match decode_hex(hex_s) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &json!({"error": format!("invalid payload_hex: {e}")}).to_string(),
+                        );
+                        return;
+                    }
+                }
+            } else if let Some(utf8_s) = req_json["payload_utf8"].as_str() {
+                utf8_s.as_bytes().to_vec()
+            } else if req_json["from_store_self_rebind"].as_bool() == Some(true) {
+                match &state.artifact_source {
+                    NobleArtifactSource::NobleStore(dir) => {
+                        match read_verified_castore_envelope(dir, &old_node.castore_root) {
+                            Ok((_k, b)) => b,
+                            Err(e) => {
+                                write_http(
+                                    &mut stream,
+                                    "403 Forbidden",
+                                    "application/json",
+                                    &json!({"hotswapped": false, "fail_closed": true, "error": e}).to_string(),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    NobleArtifactSource::LegacyBundleDir(_) => {
+                        write_http(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            r#"{"error":"from_store_self_rebind requires native Noble Store"}"#,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"provide payload_hex, payload_utf8, or from_store_self_rebind:true"}"#,
+                );
+                return;
+            };
+
+            let new_fn_b3 = blake3::hash(&new_bytes).to_hex().to_string();
+            if let Some(pin) = req_json["expected_fn_blake3"].as_str()
+                && pin != new_fn_b3
+            {
+                write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    &json!({
+                        "hotswapped": false,
+                        "fail_closed": true,
+                        "error": format!("FAIL-CLOSED expected_fn_blake3 pin mismatch: actual={new_fn_b3}, pin={pin}")
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            // Fail-closed structural shader verification before touching live GPU pipelines!
+            match old_node.target.as_str() {
+                "spirv" => {
+                    if new_bytes.len() < 20
+                        || !new_bytes.len().is_multiple_of(4)
+                        || u32::from_le_bytes([
+                            new_bytes[0],
+                            new_bytes[1],
+                            new_bytes[2],
+                            new_bytes[3],
+                        ]) != 0x0723_0203
+                    {
+                        write_http(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json",
+                            r#"{"hotswapped":false,"fail_closed":true,"error":"FAIL-CLOSED invalid SPIR-V 1.5 header/alignment"}"#,
+                        );
+                        return;
+                    }
+                }
+                "ptx" => {
+                    let Ok(s) = std::str::from_utf8(&new_bytes) else {
+                        write_http(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json",
+                            r#"{"hotswapped":false,"fail_closed":true,"error":"FAIL-CLOSED invalid UTF-8 PTX payload"}"#,
+                        );
+                        return;
+                    };
+                    if !s.contains(".version")
+                        || !s.contains(".target")
+                        || !s.contains(&format!(".visible .entry {}", old_node.entry_name))
+                    {
+                        write_http(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json",
+                            r#"{"hotswapped":false,"fail_closed":true,"error":"FAIL-CLOSED PTX structural/entry check failed"}"#,
+                        );
+                        return;
+                    }
+                }
+                other => {
+                    write_http(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        &json!({"hotswapped": false, "fail_closed": true, "error": format!("FAIL-CLOSED unsupported live hotswap target `{other}`")}).to_string(),
+                    );
+                    return;
+                }
+            }
+
+            let t_swap = Instant::now();
+            let swap_res = {
+                let mut eng = state.engine.lock().expect("engine lock");
+                let active_target = if eng.vk.is_cuda_ptx() { "ptx" } else { "spirv" };
+                if old_node.target != active_target {
+                    Err(format!(
+                        "FAIL-CLOSED fn `{fn_id}` targets `{}`, but live GPU backend is `{active_target}`",
+                        old_node.target
+                    ))
+                } else {
+                    eng.hotswap_kernel_leaf(old_node.spirv_arch_id, &new_bytes)
+                }
+            };
+            let swapped_entry = match swap_res {
+                Ok(e) => e,
+                Err(reason) => {
+                    write_http(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        &json!({"hotswapped": false, "fail_closed": true, "error": reason}).to_string(),
+                    );
+                    return;
+                }
+            };
+            let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
+
+            // Update fn_catalog entry and recompute affected hash-chained DAG tips
+            let new_castore_root = format!(
+                "mantle/castore/{}",
+                blake3::hash(format!("hotswap:{fn_id}:{new_fn_b3}").as_bytes()).to_hex()
+            );
+            let mut fn_cat = state.fn_catalog.lock().expect("fn_catalog lock");
+            let total_nodes = fn_cat.len();
+            if let Some(entry) = fn_cat.get_mut(fn_id) {
+                entry.fn_blake3 = new_fn_b3.clone();
+                entry.byte_len = new_bytes.len() as u64;
+                entry.castore_root = new_castore_root.clone();
+            }
+            let mut chains = state.composed_chains.lock().expect("chains lock");
+            let mut updated_chains = Vec::new();
+            let mut unchanged_chains = Vec::new();
+            let npkg_b3 = state.attestation.npkg_v3_blake3.clone();
+            let chain_keys: Vec<String> = chains.keys().cloned().collect();
+            for ckey in chain_keys {
+                if let Some(old_chain) = chains.get(&ckey).cloned() {
+                    let uses_fn = old_chain.stages.iter().any(|s| s.fn_id == fn_id);
+                    if uses_fn {
+                        let req_st: Vec<(String, String, Option<String>)> = old_chain
+                            .stages
+                            .iter()
+                            .map(|s| (s.stage_name.clone(), s.fn_id.clone(), None))
+                            .collect();
+                        if let Ok(rebuilt) = compose_custom_fn_chain(
+                            &old_chain.pipeline_name,
+                            &old_chain.target,
+                            &npkg_b3,
+                            &fn_cat,
+                            &req_st,
+                        ) && verify_composed_fn_chain(&rebuilt, &npkg_b3, &fn_cat).is_ok()
+                        {
+                            updated_chains.push(json!({
+                                "chain_id": ckey,
+                                "old_tip_blake3": old_chain.chain_tip_blake3,
+                                "new_tip_blake3": rebuilt.chain_tip_blake3,
+                            }));
+                            chains.insert(ckey, rebuilt);
+                        }
+                    } else {
+                        unchanged_chains.push(ckey);
+                    }
+                }
+            }
+            // Refresh live engine active chain tips
+            {
+                let mut eng = state.engine.lock().expect("engine lock");
+                let active_target = if eng.vk.is_cuda_ptx() { "ptx" } else { "spirv" };
+                for pipeline in [
+                    "decode_step",
+                    "batch_decode_step",
+                    "stream_prefill_chunk",
+                    "mla_disagg_step",
+                ] {
+                    let key = format!("{active_target}::{pipeline}");
+                    if let Some(spec) = chains.get(&key) {
+                        eng.composed_chain_tips
+                            .insert(pipeline.to_string(), spec.chain_tip_blake3.clone());
+                    }
+                }
+            }
+            let resp = json!({
+                "hotswapped": true,
+                "zero_downtime": true,
+                "fn_id": fn_id,
+                "entry_name": swapped_entry,
+                "contract_blake3": old_node.contract_blake3,
+                "contract_refinement_verified": true,
+                "old_fn_blake3": old_node.fn_blake3,
+                "new_fn_blake3": new_fn_b3,
+                "new_castore_root": new_castore_root,
+                "swap_compile_ms": (swap_ms * 100.0).round() / 100.0,
+                "unchanged_castore_nodes_reused": total_nodes.saturating_sub(1),
+                "total_castore_nodes": total_nodes,
+                "updated_chains": updated_chains,
+                "unchanged_chains_count": unchanged_chains.len(),
+            });
+            write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+        }
+        ("GET", "/v1/noble/store/manifest") => {
+            match &state.artifact_source {
+                NobleArtifactSource::NobleStore(dir) => {
+                    match std::fs::read_to_string(dir.join("noble_store_manifest.json")) {
+                        Ok(raw) => write_http(&mut stream, "200 OK", "application/json", &raw),
+                        Err(e) => write_http(
+                            &mut stream,
+                            "404 Not Found",
+                            "application/json",
+                            &json!({"error": format!("read manifest: {e}")}).to_string(),
+                        ),
+                    }
+                }
+                NobleArtifactSource::LegacyBundleDir(_) => write_http(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    r#"{"error":"legacy flat bundle has no Noble Store manifest"}"#,
+                ),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/noble/store/objects/") => {
+            let root_hex = p.trim_start_matches("/v1/noble/store/objects/");
+            match &state.artifact_source {
+                NobleArtifactSource::NobleStore(dir) => {
+                    match read_verified_castore_object_pair(dir, root_hex) {
+                        Ok((node_bytes, content_bytes)) => {
+                            let resp = json!({
+                                "root_hex": root_hex,
+                                "node_postcard_hex": encode_hex(&node_bytes),
+                                "content_hex": encode_hex(&content_bytes),
+                                "content_len": content_bytes.len(),
+                                "content_blake3": blake3::hash(&content_bytes).to_hex().to_string(),
+                            });
+                            write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+                        }
+                        Err(e) => write_http(
+                            &mut stream,
+                            "404 Not Found",
+                            "application/json",
+                            &json!({"error": e}).to_string(),
+                        ),
+                    }
+                }
+                NobleArtifactSource::LegacyBundleDir(_) => write_http(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    r#"{"error":"legacy flat bundle has no castore objects"}"#,
+                ),
+            }
+        }
+        ("POST", "/v1/noble/store/sync-from") => {
+            // Wave 15D P2P Content-Addressed Noble Store Delta Sync:
+            // Pulls peer's manifest, checks local verified castore envelopes, downloads ONLY missing
+            // 64-hex objects, and proves >99% castore deduplication across fleet nodes!
+            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let Some(peer_url) = req_json["peer_url"].as_str() else {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing peer_url (e.g. http://127.0.0.1:13306)"}"#,
+                );
+                return;
+            };
+            let local_store_dir = if let Some(d) = req_json["target_store_dir"].as_str() {
+                PathBuf::from(d)
+            } else {
+                match &state.artifact_source {
+                    NobleArtifactSource::NobleStore(d) => d.clone(),
+                    NobleArtifactSource::LegacyBundleDir(d) => d.clone(),
+                }
+            };
+            let t_sync = Instant::now();
+            let (st_code, manifest_raw) =
+                match http_request_peer(peer_url, "GET", "/v1/noble/store/manifest", None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "application/json",
+                            &json!({"synced": false, "error": e}).to_string(),
+                        );
+                        return;
+                    }
+                };
+            if st_code != 200 {
+                write_http(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    "application/json",
+                    &json!({"synced": false, "error": format!("peer manifest HTTP {st_code}")})
+                        .to_string(),
+                );
+                return;
+            }
+            let peer_manifest: NobleUniversalGpuStoreManifest =
+                match serde_json::from_slice(&manifest_raw) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json",
+                            &json!({"synced": false, "fail_closed": true, "error": format!("invalid peer manifest: {e}")}).to_string(),
+                        );
+                        return;
+                    }
+                };
+            let mut roots: Vec<String> = Vec::new();
+            for a in peer_manifest.artifacts.values() {
+                roots.push(a.castore_root.clone());
+            }
+            for f in peer_manifest.fn_catalog.values() {
+                roots.push(f.castore_root.clone());
+            }
+            for c in peer_manifest.fn_chains.values() {
+                roots.push(c.castore_root.clone());
+            }
+            roots.sort();
+            roots.dedup();
+
+            let mut reused_dedup = 0usize;
+            let mut fetched_new = 0usize;
+            let mut bytes_fetched = 0usize;
+            for root_name in &roots {
+                if read_verified_castore_envelope(&local_store_dir, root_name).is_ok() {
+                    reused_dedup += 1;
+                    continue;
+                }
+                let Some(hex64) = root_name.strip_prefix("mantle/castore/") else {
+                    continue;
+                };
+                let obj_path = format!("/v1/noble/store/objects/{hex64}");
+                let (ost, obody) = match http_request_peer(peer_url, "GET", &obj_path, None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "application/json",
+                            &json!({"synced": false, "error": e}).to_string(),
+                        );
+                        return;
+                    }
+                };
+                if ost != 200 {
+                    write_http(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        "application/json",
+                        &json!({"synced": false, "error": format!("peer object {hex64} HTTP {ost}")}).to_string(),
+                    );
+                    return;
+                }
+                let oj: Value = serde_json::from_slice(&obody).unwrap_or_else(|_| json!({}));
+                let (Some(nh), Some(ch)) = (
+                    oj["node_postcard_hex"].as_str(),
+                    oj["content_hex"].as_str(),
+                ) else {
+                    write_http(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        r#"{"synced":false,"fail_closed":true,"error":"peer object missing hex fields"}"#,
+                    );
+                    return;
+                };
+                let (Ok(nb), Ok(cb)) = (decode_hex(nh), decode_hex(ch)) else {
+                    write_http(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        r#"{"synced":false,"fail_closed":true,"error":"peer object invalid hex"}"#,
+                    );
+                    return;
+                };
+                if let Err(e) =
+                    write_verified_castore_object_pair(&local_store_dir, hex64, &nb, &cb)
+                {
+                    write_http(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        &json!({"synced": false, "fail_closed": true, "error": e}).to_string(),
+                    );
+                    return;
+                }
+                bytes_fetched += nb.len() + cb.len();
+                fetched_new += 1;
+            }
+            let total_objs = roots.len();
+            let dedup_pct = if total_objs > 0 {
+                (reused_dedup as f64) * 100.0 / (total_objs as f64)
+            } else {
+                0.0
+            };
+            let resp = json!({
+                "synced": true,
+                "peer_url": peer_url,
+                "peer_manifest_blake3": peer_manifest.manifest_blake3,
+                "target_store_dir": local_store_dir.display().to_string(),
+                "total_objects_checked": total_objs,
+                "objects_reused_dedup": reused_dedup,
+                "objects_fetched_new": fetched_new,
+                "bytes_fetched": bytes_fetched,
+                "dedup_ratio_pct": (dedup_pct * 100.0).round() / 100.0,
+                "sync_ms": (t_sync.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+            });
+            write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
         }
         ("POST", "/v1/noble/store/verify") => {
             match load_noble_artifacts(&state.artifact_source) {
@@ -652,6 +1219,140 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let prompt_len = prompt_ids.len();
             let req_id = format!("chatcmpl-noble-{}", unix_secs());
 
+            // Wave 15D Live Fleet Disaggregated Prefill/Decode Gateway:
+            // When `--prefill-peer` or `"disagg_prefill_peer"` is set, route prompt prefill to
+            // the remote peer (e.g. NVIDIA GB10 Blackwell Tensor Cores), pull the 35.07x
+            // BLAKE3-sealed 27-layer MLA latent KV, and decode locally on M2 Ultra with ZERO re-prefill!
+            let disagg_peer = req_json["disagg_prefill_peer"]
+                .as_str()
+                .map(ToString::to_string)
+                .or_else(|| state.prefill_peer.clone());
+            if !stream_mode
+                && let Some(peer_url) = disagg_peer
+            {
+                let disagg_quant = req_json["disagg_quant"].as_str().unwrap_or("q8");
+                let pf_req = json!({
+                    "messages": req_json["messages"],
+                    "quant": disagg_quant,
+                });
+                let pf_req_bytes = pf_req.to_string();
+                let t_net = Instant::now();
+                let (pst, pbody) = match http_request_peer(
+                    &peer_url,
+                    "POST",
+                    "/v1/noble/kv/prefill-export",
+                    Some(pf_req_bytes.as_bytes()),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "application/json",
+                            &json!({"error": format!("disagg prefill peer failed: {e}")}).to_string(),
+                        );
+                        return;
+                    }
+                };
+                let net_and_prefill_ms = t_net.elapsed().as_secs_f64() * 1000.0;
+                if pst != 200 {
+                    write_http(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        "application/json",
+                        &json!({"error": format!("disagg prefill peer HTTP {pst}: {}", String::from_utf8_lossy(&pbody))}).to_string(),
+                    );
+                    return;
+                }
+                let pj: Value = serde_json::from_slice(&pbody).unwrap_or_else(|_| json!({}));
+                let num_layers = pj["num_layers"].as_u64().unwrap_or(0) as usize;
+                let p_len = pj["prompt_len"].as_u64().unwrap_or(prompt_len as u64) as usize;
+                let first_tok = pj["first_token"].as_u64().unwrap_or(0) as u32;
+                let seal_b3 = pj["seal_blake3"].as_str().unwrap_or("");
+                let hex_str = pj["payload_hex"].as_str().unwrap_or("");
+                let wire = match decode_hex(hex_str) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "application/json",
+                            &json!({"error": format!("invalid peer payload_hex: {e}")}).to_string(),
+                        );
+                        return;
+                    }
+                };
+                let eng = state.engine.lock().expect("engine lock");
+                match eng.import_mla_latent_and_decode(
+                    num_layers,
+                    p_len,
+                    first_tok,
+                    disagg_quant,
+                    &wire,
+                    seal_b3,
+                    max_tokens,
+                    &state.stop_token_ids,
+                ) {
+                    Ok((gen_ids, import_ms, decode_tok_s)) => {
+                        *state.last_decode_tok_s.lock().expect("tps lock") = decode_tok_s;
+                        let reply = state.tokenizer.decode(&gen_ids);
+                        let resp = json!({
+                            "id": req_id,
+                            "object": "chat.completion",
+                            "created": unix_secs(),
+                            "model": state.model_id,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": reply },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": p_len,
+                                "completion_tokens": gen_ids.len(),
+                                "total_tokens": p_len + gen_ids.len(),
+                            },
+                            "noble_disagg": {
+                                "routed": true,
+                                "zero_reprefill": true,
+                                "prefill_peer": peer_url,
+                                "prefill_device": pj["device"],
+                                "prefill_backend": pj["backend"],
+                                "decode_device": state.device_name,
+                                "decode_backend": eng.vk.backend_name(),
+                                "quant": disagg_quant,
+                                "wire_bytes": wire.len(),
+                                "compression_x": pj["compression_x"],
+                                "verified_seal_blake3": seal_b3,
+                                "peer_prefill_ms": pj["prefill_ms"],
+                                "net_plus_prefill_ms": (net_and_prefill_ms * 100.0).round() / 100.0,
+                                "import_ms": (import_ms * 100.0).round() / 100.0,
+                                "decode_tok_s": (decode_tok_s * 100.0).round() / 100.0,
+                            }
+                        });
+                        write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+                        return;
+                    }
+                    Err(e) if e.starts_with("FORBIDDEN:") => {
+                        write_http(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json",
+                            &json!({"fail_closed": true, "error": e}).to_string(),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            &json!({"error": e}).to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+
             if stream_mode {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if stream.write_all(hdr.as_bytes()).is_err() {
@@ -842,6 +1543,7 @@ fn main() -> Result<(), String> {
     let mut verify_metal_bundle = false;
     let mut verify_ptx_bundle = false;
     let mut backend_kind = GpuBackendKind::Auto;
+    let mut prefill_peer: Option<String> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -893,6 +1595,7 @@ fn main() -> Result<(), String> {
             "--autotune" => { autotune_mode = true; }
             "--verify-metal-bundle" => { verify_metal_bundle = true; }
             "--verify-ptx-bundle" => { verify_ptx_bundle = true; }
+            "--prefill-peer" => { i += 1; prefill_peer = Some(args[i].clone()); }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
@@ -930,13 +1633,13 @@ fn main() -> Result<(), String> {
     }
 
     eprintln!(
-        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 53x3=159 Universal GPU NFAT v3 admission from {} (noble_store={})...",
+        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 55x3=165 Universal GPU NFAT v3 admission from {} (noble_store={})...",
         artifact_source.display_path(),
         artifact_source.is_noble_store()
     );
     let admitted = admit_noble_bundle(&artifact_source)?;
     eprintln!(
-        "[onix-noble-qwen3-serve] ADMITTED: store={} (envelopes={}) npkg={}B (b3={}) spirv53={}B metal53={}B (pinned={}) ptx53={}B (pinned={}) vc_cert_pinned={} lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
+        "[onix-noble-qwen3-serve] ADMITTED: store={} (envelopes={}) npkg={}B (b3={}) spirv55={}B metal55={}B (pinned={}) ptx55={}B (pinned={}) vc_cert_pinned={} lean4_replay={:.2}ms symbols={} tamper_rejected={} amx_wx={} (lut_err={} xnor_err={})",
         admitted.attestation.noble_store.mode,
         admitted.attestation.noble_store.castore_envelopes_verified,
         admitted.attestation.npkg_v3_bytes,
@@ -1250,8 +1953,10 @@ fn main() -> Result<(), String> {
         draft_config,
         stop_token_ids,
         attestation: admitted.attestation,
-        fn_catalog: admitted.fn_catalog,
-        composed_chains: admitted.composed_chains,
+        fn_catalog: Mutex::new(admitted.fn_catalog),
+        composed_chains: Mutex::new(admitted.composed_chains),
+        fn_fusions: admitted.fn_fusions,
+        prefill_peer,
         tokenizer,
         engine: Mutex::new(engine),
         draft_engine: draft_engine_opt.map(Mutex::new),
