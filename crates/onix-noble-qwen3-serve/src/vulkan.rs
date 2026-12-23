@@ -107,6 +107,32 @@ struct VkPhysicalDeviceVulkanMemoryModelFeatures {
 }
 
 #[repr(C)]
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    s_type: u32,
+    p_next: *mut c_void,
+    shader_float16: VkBool32,
+    shader_int8: VkBool32,
+}
+
+#[repr(C)]
+struct VkPhysicalDevice16BitStorageFeatures {
+    s_type: u32,
+    p_next: *mut c_void,
+    storage_buffer_16bit_access: VkBool32,
+    uniform_and_storage_buffer_16bit_access: VkBool32,
+    storage_push_constant_16: VkBool32,
+    storage_input_output_16: VkBool32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+    s_type: u32,
+    p_next: *mut c_void,
+    cooperative_matrix: VkBool32,
+    cooperative_matrix_robust_buffer_access: VkBool32,
+}
+
+#[repr(C)]
 struct VkDeviceQueueCreateInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -412,6 +438,7 @@ pub struct ComputePipeline {
 pub struct VulkanContext {
     fns: VkFns,
     pub device_name: String,
+    pub coopmat_enabled: bool,
     _instance: VkInstance,
     pub device: VkDevice,
     queue: VkQueue,
@@ -523,9 +550,29 @@ impl VulkanContext {
             .position(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
             .ok_or("no compute queue family")? as u32;
 
+        let mut coopmat_feat = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+            s_type: 1_000_506_000,
+            p_next: ptr::null_mut(),
+            cooperative_matrix: 1,
+            cooperative_matrix_robust_buffer_access: 0,
+        };
+        let mut storage16_feat = VkPhysicalDevice16BitStorageFeatures {
+            s_type: 1_000_083_000,
+            p_next: (&mut coopmat_feat as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast(),
+            storage_buffer_16bit_access: 1,
+            uniform_and_storage_buffer_16bit_access: 0,
+            storage_push_constant_16: 0,
+            storage_input_output_16: 0,
+        };
+        let mut f16_feat = VkPhysicalDeviceShaderFloat16Int8Features {
+            s_type: 1_000_082_000,
+            p_next: (&mut storage16_feat as *mut VkPhysicalDevice16BitStorageFeatures).cast(),
+            shader_float16: 1,
+            shader_int8: 0,
+        };
         let mut vmm = VkPhysicalDeviceVulkanMemoryModelFeatures {
             s_type: 1_000_211_000,
-            p_next: ptr::null_mut(),
+            p_next: (&mut f16_feat as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast(),
             vulkan_memory_model: 1,
             vulkan_memory_model_device_scope: 1,
             vulkan_memory_model_availability_visibility_chains: 0,
@@ -539,7 +586,9 @@ impl VulkanContext {
             queue_count: 1,
             p_queue_priorities: &prio,
         };
-        let dci = VkDeviceCreateInfo {
+        let ext_coopmat = CString::new("VK_KHR_cooperative_matrix").map_err(|e| e.to_string())?;
+        let ext_ptrs = [ext_coopmat.as_ptr()];
+        let dci_coop = VkDeviceCreateInfo {
             s_type: 3,
             p_next: (&mut vmm as *mut VkPhysicalDeviceVulkanMemoryModelFeatures).cast(),
             flags: 0,
@@ -547,15 +596,34 @@ impl VulkanContext {
             p_queue_create_infos: &qci,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
+            enabled_extension_count: 1,
+            pp_enabled_extension_names: ext_ptrs.as_ptr(),
             p_enabled_features: ptr::null(),
         };
         let mut device: VkDevice = ptr::null_mut();
-        let rc = unsafe { (fns.create_device)(phys, &dci, ptr::null(), &mut device) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateDevice failed: {rc}"));
-        }
+        let rc_coop = unsafe { (fns.create_device)(phys, &dci_coop, ptr::null(), &mut device) };
+        let coopmat_enabled = if rc_coop == VK_SUCCESS {
+            true
+        } else {
+            vmm.p_next = ptr::null_mut();
+            let dci_base = VkDeviceCreateInfo {
+                s_type: 3,
+                p_next: (&mut vmm as *mut VkPhysicalDeviceVulkanMemoryModelFeatures).cast(),
+                flags: 0,
+                queue_create_info_count: 1,
+                p_queue_create_infos: &qci,
+                enabled_layer_count: 0,
+                pp_enabled_layer_names: ptr::null(),
+                enabled_extension_count: 0,
+                pp_enabled_extension_names: ptr::null(),
+                p_enabled_features: ptr::null(),
+            };
+            let rc = unsafe { (fns.create_device)(phys, &dci_base, ptr::null(), &mut device) };
+            if rc != VK_SUCCESS {
+                return Err(format!("vkCreateDevice failed: {rc} (coopmat rc={rc_coop})"));
+            }
+            false
+        };
 
         let mut queue: VkQueue = ptr::null_mut();
         unsafe { (fns.get_device_queue)(device, qf_idx, 0, &mut queue) };
@@ -599,6 +667,7 @@ impl VulkanContext {
         Ok(Self {
             fns,
             device_name,
+            coopmat_enabled,
             _instance: instance,
             device,
             queue,

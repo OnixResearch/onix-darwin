@@ -126,7 +126,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 42-shader Universal NFAT v3 SPIR-V 1.5, Fused 2-Dispatch MoE + Continuous Batching + Radix Q4-KV + Suffix SpecDecode + Q2-MoE + Verified Tool + RLVR)",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + 48-shader Universal NFAT v3 SPIR-V 1.5, DeepSeek MLA + CoopMat 16x32 + Fused 2-Dispatch MoE + Continuous Batching + Radix Q4-KV + Suffix SpecDecode + Q2-MoE + Verified Tool + RLVR)",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
                 "draft_model_config": state.draft_config,

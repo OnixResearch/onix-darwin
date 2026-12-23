@@ -23,25 +23,27 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use onix_darwin_core::noble_npkg_amx::{
-    NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_EMBED_Q4,
+    NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4,
+    NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32, NFAT_ARCH_BOREALIS_EMBED_Q4,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
-    NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE, NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2,
+    NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE, NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128,
+    NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128,
+    NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK, NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2,
     NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4, NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2,
     NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4, NFAT_ARCH_BOREALIS_MOE_TOPK_ROUTER_F32,
     NFAT_ARCH_BOREALIS_Q2_GEMV_UVEC4_BF16, NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4, NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16,
-    NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16,
-    NFAT_ARCH_BOREALIS_Q4_GEMM_PREFILL4_UVEC4, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_16LANE,
-    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_2ROW, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_32LANE,
-    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_4ROW, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE,
-    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW, NFAT_ARCH_BOREALIS_Q8_GEMV_BF16,
-    NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV, NFAT_ARCH_BOREALIS_RMSNORM_BATCH_VEC4_BF16,
-    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16, NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16,
-    NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16, NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128,
-    NFAT_ARCH_BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32, NFAT_ARCH_BOREALIS_SWIGLU,
-    NFAT_ARCH_BOREALIS_TERNARY158_GEMV_UVEC4_BF16,
+    NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16, NFAT_ARCH_BOREALIS_Q4_GEMM_PREFILL4_UVEC4,
+    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_16LANE, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_2ROW,
+    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_32LANE, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_4ROW,
+    NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW,
+    NFAT_ARCH_BOREALIS_Q8_GEMV_BF16, NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV,
+    NFAT_ARCH_BOREALIS_RMSNORM_BATCH_VEC4_BF16, NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16,
+    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16, NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16,
+    NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128, NFAT_ARCH_BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32,
+    NFAT_ARCH_BOREALIS_SWIGLU, NFAT_ARCH_BOREALIS_TERNARY158_GEMV_UVEC4_BF16,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -64,6 +66,65 @@ fn align_up(v: u64) -> u64 {
     v.div_ceil(ALIGN) * ALIGN
 }
 
+fn compute_yarn_inv_freq_and_scale(
+    rope_dim: u32,
+    qk_head_dim: u32,
+    rope_theta: f64,
+    rope_scaling: &Value,
+) -> (Vec<f32>, f32) {
+    let half = (rope_dim / 2) as usize;
+    let base_scale = 1.0 / f64::from(qk_head_dim).sqrt();
+    let is_yarn = rope_scaling["type"].as_str() == Some("yarn")
+        || rope_scaling["rope_type"].as_str() == Some("yarn");
+    if !is_yarn {
+        let freqs = (0..half)
+            .map(|i| (1.0 / rope_theta.powf((2 * i) as f64 / f64::from(rope_dim))) as f32)
+            .collect();
+        return (freqs, base_scale as f32);
+    }
+    let factor = rope_scaling["factor"].as_f64().unwrap_or(1.0);
+    let orig_max = rope_scaling["original_max_position_embeddings"]
+        .as_f64()
+        .unwrap_or(4096.0);
+    let beta_fast = rope_scaling["beta_fast"].as_f64().unwrap_or(32.0);
+    let beta_slow = rope_scaling["beta_slow"].as_f64().unwrap_or(1.0);
+    let mscale_param = rope_scaling["mscale"].as_f64().unwrap_or(1.0);
+    let mscale_all_dim = rope_scaling["mscale_all_dim"].as_f64().unwrap_or(0.0);
+    let corr_dim = |num_rot: f64| -> f64 {
+        (f64::from(rope_dim) * (orig_max / (num_rot * 2.0 * std::f64::consts::PI)).ln())
+            / (2.0 * rope_theta.ln())
+    };
+    let low = corr_dim(beta_fast).floor().max(0.0);
+    let high = corr_dim(beta_slow).ceil().min(f64::from(rope_dim - 1));
+    let denom = (high - low).max(0.001);
+    let mut freqs = Vec::with_capacity(half);
+    for i in 0..half {
+        let exp = (2 * i) as f64 / f64::from(rope_dim);
+        let freq_extra = 1.0 / rope_theta.powf(exp);
+        let freq_inter = 1.0 / (factor * rope_theta.powf(exp));
+        let ramp = (((i as f64) - low) / denom).clamp(0.0, 1.0);
+        let mask = 1.0 - ramp;
+        freqs.push((freq_inter * (1.0 - mask) + freq_extra * mask) as f32);
+    }
+    let yarn_mscale = |scale: f64, mscale: f64| -> f64 {
+        if scale <= 1.0 {
+            1.0
+        } else {
+            0.1 * mscale * scale.ln() + 1.0
+        }
+    };
+    let attn_scale = if mscale_all_dim > 0.0 {
+        let ms = yarn_mscale(factor, mscale_all_dim);
+        base_scale * ms * ms
+    } else if mscale_param > 0.0 {
+        let ms = yarn_mscale(factor, mscale_param);
+        base_scale * ms * ms
+    } else {
+        base_scale
+    };
+    (freqs, attn_scale as f32)
+}
+
 /// Model architecture & quantization geometry parsed dynamically from HuggingFace `config.json`.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelConfig {
@@ -72,15 +133,32 @@ pub struct ModelConfig {
     pub hidden_size: u32,
     pub intermediate_size: u32,
     pub moe_intermediate_size: u32,
+    pub shared_intermediate_size: u32,
+    pub first_k_dense_replace: usize,
+    pub n_shared_experts: u32,
     pub num_experts: u32,
     pub num_experts_per_tok: u32,
     pub norm_topk_prob: bool,
     pub is_moe: bool,
+    pub is_mla: bool,
+    pub kv_lora_rank: u32,
+    pub qk_nope_head_dim: u32,
+    pub qk_rope_head_dim: u32,
+    pub v_head_dim: u32,
+    pub qk_head_dim: u32,
     pub num_attention_heads: u32,
     pub num_key_value_heads: u32,
     pub head_dim: u32,
     pub q_dim: u32,
+    pub o_in_dim: u32,
     pub kv_dim: u32,
+    pub k_tok_floats: u32,
+    pub v_tok_floats: u32,
+    pub k_q4_blks_per_tok: u32,
+    pub v_q4_blks_per_tok: u32,
+    pub attn_scale: f32,
+    #[serde(skip)]
+    pub yarn_inv_freq: Vec<f32>,
     pub gqa_ratio_shift: u32,
     pub vocab_size: u32,
     pub rms_norm_eps: f32,
@@ -92,6 +170,7 @@ pub struct ModelConfig {
     pub quant_bits: u32,
     pub moe_expert_bits: u32,
     pub kv_quant_q4: bool,
+    pub coopmat_enabled: bool,
     pub eos_token_ids: Vec<u32>,
     pub shard_count: usize,
     pub weight_buffer_chunks: usize,
@@ -127,11 +206,17 @@ impl ModelConfig {
         let num_hidden_layers = req_u32("num_hidden_layers")? as usize;
         let hidden_size = req_u32("hidden_size")?;
         let intermediate_size = req_u32("intermediate_size")?;
-        let num_experts = val["num_experts"].as_u64().unwrap_or(0) as u32;
+        let num_experts = val["num_experts"]
+            .as_u64()
+            .or_else(|| val["n_routed_experts"].as_u64())
+            .unwrap_or(0) as u32;
         let num_experts_per_tok = val["num_experts_per_tok"].as_u64().unwrap_or(0) as u32;
         let moe_intermediate_size = val["moe_intermediate_size"]
             .as_u64()
             .unwrap_or(u64::from(intermediate_size)) as u32;
+        let first_k_dense_replace = val["first_k_dense_replace"].as_u64().unwrap_or(0) as usize;
+        let n_shared_experts = val["n_shared_experts"].as_u64().unwrap_or(0) as u32;
+        let shared_intermediate_size = n_shared_experts * moe_intermediate_size;
         let norm_topk_prob = val["norm_topk_prob"].as_bool().unwrap_or(true);
         let is_moe = num_experts > 0 && num_experts_per_tok > 0;
 
@@ -140,10 +225,23 @@ impl ModelConfig {
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(num_attention_heads);
+        let kv_lora_rank = val["kv_lora_rank"].as_u64().unwrap_or(0) as u32;
+        let is_mla = kv_lora_rank > 0;
+        let qk_nope_head_dim = val["qk_nope_head_dim"].as_u64().unwrap_or(128) as u32;
+        let qk_rope_head_dim = val["qk_rope_head_dim"].as_u64().unwrap_or(64) as u32;
         let head_dim = val["head_dim"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(hidden_size / num_attention_heads.max(1));
+        let v_head_dim = val["v_head_dim"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(head_dim);
+        let qk_head_dim = if is_mla {
+            qk_nope_head_dim + qk_rope_head_dim
+        } else {
+            head_dim
+        };
         let vocab_size = req_u32("vocab_size")?;
         let rms_norm_eps = val["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let rope_theta = val["rope_theta"].as_f64().unwrap_or(1_000_000.0);
@@ -162,21 +260,39 @@ impl ModelConfig {
                 "unsupported quantization bits={quant_bits} group_size={quant_group_size} (runtime supports MLX 4-bit group_size=64)"
             ));
         }
-        if !matches!(head_dim, 64 | 128) {
-            return Err(format!("unsupported head_dim={head_dim} (expected 64 or 128)"));
+        if is_mla {
+            if qk_nope_head_dim != 128 || qk_rope_head_dim != 64 || v_head_dim != 128 {
+                return Err(format!(
+                    "unsupported MLA head dims nope={qk_nope_head_dim} rope={qk_rope_head_dim} v={v_head_dim} (expected 128/64/128)"
+                ));
+            }
+        } else {
+            if !matches!(head_dim, 64 | 128) {
+                return Err(format!("unsupported head_dim={head_dim} (expected 64 or 128)"));
+            }
+            if kv_quant_q4 && head_dim != 128 {
+                return Err("Q4-KV compression currently requires head_dim=128".into());
+            }
+            if num_key_value_heads == 0 || !num_attention_heads.is_multiple_of(num_key_value_heads) {
+                return Err(format!(
+                    "invalid GQA head counts: {num_attention_heads}/{num_key_value_heads}"
+                ));
+            }
+            let gqa_ratio = num_attention_heads / num_key_value_heads;
+            if !gqa_ratio.is_power_of_two() {
+                return Err(format!("non-power-of-two GQA ratio {gqa_ratio}"));
+            }
         }
-        if kv_quant_q4 && head_dim != 128 {
-            return Err("Q4-KV compression currently requires head_dim=128".into());
-        }
-        if num_key_value_heads == 0 || !num_attention_heads.is_multiple_of(num_key_value_heads) {
-            return Err(format!(
-                "invalid GQA head counts: {num_attention_heads}/{num_key_value_heads}"
-            ));
-        }
-        let gqa_ratio = num_attention_heads / num_key_value_heads;
-        if !gqa_ratio.is_power_of_two() {
-            return Err(format!("non-power-of-two GQA ratio {gqa_ratio}"));
-        }
+        let gqa_ratio = if is_mla {
+            1
+        } else {
+            num_attention_heads / num_key_value_heads
+        };
+        let (yarn_inv_freq, attn_scale) = if is_mla {
+            compute_yarn_inv_freq_and_scale(qk_rope_head_dim, qk_head_dim, rope_theta, &val["rope_scaling"])
+        } else {
+            (Vec::new(), 1.0_f32 / (head_dim as f32).sqrt())
+        };
 
         let mut eos_token_ids = Vec::new();
         if let Some(id) = val["eos_token_id"].as_u64() {
@@ -194,7 +310,13 @@ impl ModelConfig {
             4096 => NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16,
             _ => NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16,
         };
-        let selected_gqa_arch_id = if kv_quant_q4 {
+        let selected_gqa_arch_id = if is_mla {
+            if kv_quant_q4 {
+                NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128
+            } else {
+                NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128
+            }
+        } else if kv_quant_q4 {
             NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128
         } else if head_dim == 64 {
             NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64
@@ -216,21 +338,65 @@ impl ModelConfig {
             NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4
         };
 
+        let q_dim = num_attention_heads * qk_head_dim;
+        let o_in_dim = if is_mla {
+            num_attention_heads * v_head_dim
+        } else {
+            q_dim
+        };
+        let kv_dim = num_key_value_heads * head_dim;
+        let k_tok_floats = if is_mla {
+            num_attention_heads * qk_head_dim
+        } else {
+            kv_dim
+        };
+        let v_tok_floats = if is_mla {
+            num_attention_heads * v_head_dim
+        } else {
+            kv_dim
+        };
+        let k_q4_blks_per_tok = if is_mla {
+            num_attention_heads * 6
+        } else {
+            num_key_value_heads * 4
+        };
+        let v_q4_blks_per_tok = if is_mla {
+            num_attention_heads * 4
+        } else {
+            num_key_value_heads * 4
+        };
+
         Ok(Self {
             model_type,
             num_hidden_layers,
             hidden_size,
             intermediate_size,
             moe_intermediate_size,
+            shared_intermediate_size,
+            first_k_dense_replace,
+            n_shared_experts,
             num_experts,
             num_experts_per_tok,
             norm_topk_prob,
             is_moe,
+            is_mla,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            qk_head_dim,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
-            q_dim: num_attention_heads * head_dim,
-            kv_dim: num_key_value_heads * head_dim,
+            q_dim,
+            o_in_dim,
+            kv_dim,
+            k_tok_floats,
+            v_tok_floats,
+            k_q4_blks_per_tok,
+            v_q4_blks_per_tok,
+            attn_scale,
+            yarn_inv_freq,
             gqa_ratio_shift: gqa_ratio.trailing_zeros(),
             vocab_size,
             rms_norm_eps,
@@ -242,6 +408,7 @@ impl ModelConfig {
             quant_bits,
             moe_expert_bits,
             kv_quant_q4,
+            coopmat_enabled: false,
             eos_token_ids,
             shard_count: 1,
             weight_buffer_chunks: 1,
@@ -249,7 +416,11 @@ impl ModelConfig {
             weights_arena_bytes: 0,
             kv_cache_bytes: 0,
             selected_rmsnorm_arch_id,
-            selected_rope_arch_id: NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV,
+            selected_rope_arch_id: if is_mla {
+                NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK
+            } else {
+                NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV
+            },
             selected_gqa_arch_id,
             selected_fused_mlp_arch_id,
         })
@@ -345,8 +516,52 @@ fn moe_expert_triplet_prefix(name: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Convert IEEE-754 binary16 (`F16`) bit pattern to `f32`, then round-to-nearest-even `BF16`.
+#[inline]
+fn f16_bits_to_bf16_bits(h: u16) -> u16 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let mant = u32::from(h & 0x03FF);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    // Round-to-nearest-even f32 -> bf16 (preserve NaN)
+    if (f32_bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((f32_bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (f32_bits >> 16) & 1;
+    let rounded = f32_bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+fn convert_f16_slice_to_bf16_inplace(bytes: &mut [u8]) {
+    for chunk in bytes.chunks_exact_mut(2) {
+        let h = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let b = f16_bits_to_bf16_bits(h).to_le_bytes();
+        chunk[0] = b[0];
+        chunk[1] = b[1];
+    }
+}
+
 /// Chunked multi-shard safetensors GPU loader: keeps every `VkBuffer <= 3 GiB`
 /// (`< Borealis 4 GiB maxStorageBufferRange`) so 17 GB MoE and 150 GB+ models load cleanly.
+/// Automatically converts IEEE-754 `F16` tensors (norms, scales, biases, routers) to `BF16`
+/// so all 48 Noble `BF16` shaders run universally on both `BF16` and `F16` MLX checkpoints.
 /// When `moe_expert_quant_q2` is true, requantizes `switch_mlp` expert triplets from MLX Q4
 /// (`36 B/64w`) to Noble Q2 (`20 B/64w`, `1.80x` compression) on the fly.
 fn load_safetensors_chunked_gpu(
@@ -358,8 +573,8 @@ fn load_safetensors_chunked_gpu(
     let shard_count = shard_names.len();
 
     let mut shard_files: Vec<File> = Vec::with_capacity(shard_count);
-    let mut raw_entries: Vec<(usize, String, u64, u64)> = Vec::new();
-    let mut raw_index: HashMap<String, (usize, u64, u64)> = HashMap::new();
+    let mut raw_entries: Vec<(usize, String, u64, u64, bool)> = Vec::new();
+    let mut raw_index: HashMap<String, (usize, u64, u64, bool)> = HashMap::new();
 
     for (s_idx, shard_name) in shard_names.iter().enumerate() {
         let path = model_dir.join(shard_name);
@@ -376,23 +591,24 @@ fn load_safetensors_chunked_gpu(
         let data_base = 8 + hdr_len;
 
         let obj = hdr.as_object().ok_or("safetensors header not JSON object")?;
-        let mut shard_entries: Vec<(String, u64, u64)> = Vec::with_capacity(obj.len());
+        let mut shard_entries: Vec<(String, u64, u64, bool)> = Vec::with_capacity(obj.len());
         for (name, meta) in obj {
             if name == "__metadata__" {
                 continue;
             }
+            let is_f16 = meta["dtype"].as_str() == Some("F16");
             let offs = meta["data_offsets"]
                 .as_array()
                 .ok_or("missing data_offsets")?;
             let start = offs[0].as_u64().ok_or("bad offset start")?;
             let end = offs[1].as_u64().ok_or("bad offset end")?;
             let size = end.checked_sub(start).ok_or("inverted data_offsets")?;
-            shard_entries.push((name.clone(), data_base + start, size));
+            shard_entries.push((name.clone(), data_base + start, size, is_f16));
         }
-        shard_entries.sort_by_key(|(_, abs_off, _)| *abs_off);
-        for (name, abs_off, size) in shard_entries {
-            raw_index.insert(name.clone(), (s_idx, abs_off, size));
-            raw_entries.push((s_idx, name, abs_off, size));
+        shard_entries.sort_by_key(|(_, abs_off, _, _)| *abs_off);
+        for (name, abs_off, size, is_f16) in shard_entries {
+            raw_index.insert(name.clone(), (s_idx, abs_off, size, is_f16));
+            raw_entries.push((s_idx, name, abs_off, size, is_f16));
         }
         shard_files.push(f);
     }
@@ -403,7 +619,7 @@ fn load_safetensors_chunked_gpu(
     let mut cur_chunk = 0usize;
     let mut cur_off = 0u64;
     let mut total_bytes = 0u64;
-    for (_, name, _, size) in &raw_entries {
+    for (_, name, _, size, _) in &raw_entries {
         let gpu_size = if moe_expert_quant_q2
             && moe_expert_triplet_prefix(name).is_some_and(|(_, suf)| suf == ".weight")
         {
@@ -433,7 +649,8 @@ fn load_safetensors_chunked_gpu(
     let mut tensors: HashMap<String, TensorSlice> = HashMap::with_capacity(raw_entries.len());
     let mut q2_prefixes: BTreeSet<String> = BTreeSet::new();
     let mut placement_map: HashMap<String, (usize, u64, u64)> = HashMap::with_capacity(raw_entries.len());
-    for ((s_idx, name, abs_off, size), (buf_idx, offset, gpu_size)) in
+    let mut f16_converted_count = 0usize;
+    for ((s_idx, name, abs_off, size, is_f16), (buf_idx, offset, gpu_size)) in
         raw_entries.into_iter().zip(placements)
     {
         placement_map.insert(name.clone(), (buf_idx, offset, gpu_size));
@@ -456,7 +673,16 @@ fn load_safetensors_chunked_gpu(
         };
         f.read_exact(dst)
             .map_err(|e| format!("read tensor {name}: {e}"))?;
+        if is_f16 {
+            convert_f16_slice_to_bf16_inplace(dst);
+            f16_converted_count += 1;
+        }
         tensors.insert(name, TensorSlice { buf_idx, offset, size });
+    }
+    if f16_converted_count > 0 {
+        eprintln!(
+            "[onix-noble-qwen3-serve] Auto-converted {f16_converted_count} F16 checkpoint tensors to BF16 on load"
+        );
     }
 
     if moe_expert_quant_q2 && !q2_prefixes.is_empty() {
@@ -466,10 +692,13 @@ fn load_safetensors_chunked_gpu(
             let s_name = format!("{prefix}.scales");
             let b_name = format!("{prefix}.biases");
             let read_raw = |files: &mut [File], key: &str| -> Result<Vec<u8>, String> {
-                let &(si, off, sz) = raw_index.get(key).ok_or_else(|| format!("missing {key}"))?;
+                let &(si, off, sz, is_f16) = raw_index.get(key).ok_or_else(|| format!("missing {key}"))?;
                 let mut v = vec![0u8; sz as usize];
                 files[si].seek(SeekFrom::Start(off)).map_err(|e| format!("seek {key}: {e}"))?;
                 files[si].read_exact(&mut v).map_err(|e| format!("read {key}: {e}"))?;
+                if is_f16 {
+                    convert_f16_slice_to_bf16_inplace(&mut v);
+                }
                 Ok(v)
             };
             let w4 = read_raw(&mut shard_files, &w_name)?;
@@ -502,6 +731,38 @@ fn load_safetensors_chunked_gpu(
     Ok(LoadedWeights { bufs, tensors, shard_count, total_bytes })
 }
 
+struct SharedExpertsSets {
+    fused_gate_up_swiglu: VkDescriptorSet,
+    gate_proj: VkDescriptorSet,
+    up_proj: VkDescriptorSet,
+    down_proj: VkDescriptorSet,
+}
+
+enum LayerAttn {
+    Gqa {
+        q_proj: VkDescriptorSet,
+        k_proj: VkDescriptorSet,
+        v_proj: VkDescriptorSet,
+        q_rope: Vec<VkDescriptorSet>,
+        k_rope: Vec<VkDescriptorSet>,
+        k_quant_q4: Option<Vec<VkDescriptorSet>>,
+        v_quant_q4: Option<Vec<VkDescriptorSet>>,
+        gqa_attn: [VkDescriptorSet; PREFILL_BATCH],
+        gqa_attn_batch: Option<VkDescriptorSet>,
+    },
+    Mla {
+        q_proj: VkDescriptorSet,
+        kv_a_proj: VkDescriptorSet,
+        kv_a_norm: Vec<VkDescriptorSet>,
+        kv_b_proj: VkDescriptorSet,
+        rope_kv_pack: Vec<VkDescriptorSet>,
+        k_quant_q4: Option<Vec<VkDescriptorSet>>,
+        v_quant_q4: Option<Vec<VkDescriptorSet>>,
+        mla_attn_fp32: Option<VkDescriptorSet>,
+        mla_attn_q4_batch: Option<VkDescriptorSet>,
+    },
+}
+
 enum LayerMlp {
     Dense {
         fused_gate_up_swiglu: VkDescriptorSet,
@@ -510,24 +771,18 @@ enum LayerMlp {
         down_proj: VkDescriptorSet,
     },
     Moe {
-        router_q8_b: Vec<VkDescriptorSet>,
+        router_is_bf16: bool,
+        router_b: Vec<VkDescriptorSet>,
         fused_gate_up_b: Vec<VkDescriptorSet>,
         fused_down_b: Vec<VkDescriptorSet>,
+        shared_experts: Option<SharedExpertsSets>,
     },
 }
 
 struct LayerSets {
     input_norm: [VkDescriptorSet; PREFILL_BATCH],
     input_norm_batch: VkDescriptorSet,
-    q_proj: VkDescriptorSet,
-    k_proj: VkDescriptorSet,
-    v_proj: VkDescriptorSet,
-    q_rope: Vec<VkDescriptorSet>,
-    k_rope: Vec<VkDescriptorSet>,
-    k_quant_q4: Option<Vec<VkDescriptorSet>>,
-    v_quant_q4: Option<Vec<VkDescriptorSet>>,
-    gqa_attn: [VkDescriptorSet; PREFILL_BATCH],
-    gqa_attn_batch: Option<VkDescriptorSet>,
+    attn: LayerAttn,
     o_proj: VkDescriptorSet,
     post_norm: [VkDescriptorSet; PREFILL_BATCH],
     post_norm_batch: VkDescriptorSet,
@@ -574,6 +829,7 @@ pub struct NobleQwen3Engine {
     pipe_q4_gemm_prefill4: ComputePipeline,
     pipe_q4_gemm_batch: ComputePipeline,
     pipe_q4_gemm_batch16: ComputePipeline,
+    pipe_coopmat_q4_gemm_batch16: Option<ComputePipeline>,
     pipe_rmsnorm_reg_vec4_2560: ComputePipeline,
     pipe_rmsnorm_reg_vec4_4096: ComputePipeline,
     pipe_rmsnorm_vec4: ComputePipeline,
@@ -585,6 +841,10 @@ pub struct NobleQwen3Engine {
     pipe_kv_quant_q4: ComputePipeline,
     pipe_gqa_flash8_q4kv: ComputePipeline,
     pipe_gqa_flash8_q4kv_batch: ComputePipeline,
+    pipe_bf16_gemv: ComputePipeline,
+    pipe_mla_qk_rope_pack: ComputePipeline,
+    pipe_mla_attn_fp32: ComputePipeline,
+    pipe_mla_attn_q4_batch: ComputePipeline,
     pipe_swiglu: ComputePipeline,
     pipe_embed_q4: ComputePipeline,
     pipe_argmax_vec4: ComputePipeline,
@@ -634,6 +894,7 @@ impl NobleQwen3Engine {
             _ => None,
         };
         let prefill4_cap = !config.is_moe
+            && !config.is_mla
             && config.hidden_size.is_multiple_of(512)
             && config.q_dim.is_multiple_of(512)
             && config.intermediate_size.is_multiple_of(512);
@@ -660,6 +921,23 @@ impl NobleQwen3Engine {
         let pipe_q4_gemm_prefill4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_GEMM_PREFILL4_UVEC4)?, "noble_q4_gemm_prefill4_uvec4_bf16", 5, 16)?;
         let pipe_q4_gemm_batch = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16)?, "noble_q4_gemm_batch_uvec4_bf16", 5, 16)?;
         let pipe_q4_gemm_batch16 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16)?, "noble_q4_gemm_batch16_uvec4_bf16", 5, 16)?;
+        let pipe_coopmat_q4_gemm_batch16 = if vk.coopmat_enabled {
+            match vk.create_compute_pipeline(
+                spv(NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32)?,
+                "noble_coopmat_q4_gemm_batch16_f32",
+                5,
+                16,
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("[onix-noble-qwen3-serve] CoopMat arch_id=53 pipeline unavailable ({e}); using scalar arch_id=48");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        config.coopmat_enabled = pipe_coopmat_q4_gemm_batch16.is_some();
         let pipe_rmsnorm_reg_vec4_2560 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16)?, "noble_rmsnorm_reg_vec4_bf16", 3, 16)?;
         let pipe_rmsnorm_reg_vec4_4096 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16)?, "noble_rmsnorm_reg_vec4_4096_bf16", 3, 16)?;
         let pipe_rmsnorm_vec4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16)?, "noble_rmsnorm_vec4_bf16", 3, 16)?;
@@ -671,6 +949,10 @@ impl NobleQwen3Engine {
         let pipe_kv_quant_q4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE)?, "noble_kv_quant_q4_write", 3, 16)?;
         let pipe_gqa_flash8_q4kv = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128)?, "noble_gqa_attn_flash8_q4kv_d128", 6, 16)?;
         let pipe_gqa_flash8_q4kv_batch = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128)?, "noble_gqa_attn_flash8_q4kv_batch_d128", 7, 16)?;
+        let pipe_bf16_gemv = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4)?, "noble_bf16_gemv_vec4", 3, 16)?;
+        let pipe_mla_qk_rope_pack = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK)?, "noble_mla_qk_rope_d192_kv_pack", 6, 16)?;
+        let pipe_mla_attn_fp32 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128)?, "noble_mla_attn_flash8_d192_v128", 4, 16)?;
+        let pipe_mla_attn_q4_batch = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128)?, "noble_mla_attn_flash8_q4kv_batch_d192_v128", 7, 16)?;
         let pipe_swiglu = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_SWIGLU)?, "noble_swiglu", 3, 16)?;
         let pipe_embed_q4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_EMBED_Q4)?, "noble_embed_q4", 4, 16)?;
         let pipe_argmax_vec4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32)?, "noble_argmax_vec4_f32", 2, 16)?;
@@ -701,9 +983,12 @@ impl NobleQwen3Engine {
         config.weight_buffer_chunks = weights_bufs.len();
         config.tensor_count = tensors.len();
         config.weights_arena_bytes = total_arena;
-        config.has_qk_norm = tensors.contains_key("model.layers.0.self_attn.q_norm.weight")
+        config.has_qk_norm = !config.is_mla
+            && tensors.contains_key("model.layers.0.self_attn.q_norm.weight")
             && tensors.contains_key("model.layers.0.self_attn.k_norm.weight");
-        config.selected_rope_arch_id = if config.has_qk_norm {
+        config.selected_rope_arch_id = if config.is_mla {
+            NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK
+        } else if config.has_qk_norm {
             NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV
         } else {
             NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128
@@ -711,7 +996,7 @@ impl NobleQwen3Engine {
         config.untied_lm_head_active =
             !config.tie_word_embeddings && tensors.contains_key("lm_head.weight");
 
-        // Allocate continuous-batch (B<=16) activations + slot metadata + MoE scratch + KV cache arena
+        // Allocate continuous-batch (B<=16) activations + slot metadata + MoE/MLA scratch + KV cache arena
         let mut act_cur = 0u64;
         let mut alloc_act = |bytes: u64| -> (u64, u64) {
             let off = act_cur;
@@ -722,26 +1007,33 @@ impl NobleQwen3Engine {
         let b16 = MAX_CONT_BATCH as u64;
         let x_tok_bytes = u64::from(config.hidden_size) * 4;
         let q_tok_bytes = u64::from(config.q_dim) * 4;
-        let kv_tok_bytes = u64::from(config.kv_dim) * 4;
-        let mlp_dim = if config.is_moe {
-            config.moe_intermediate_size
-        } else {
-            config.intermediate_size
-        };
+        let o_in_tok_bytes = u64::from(config.o_in_dim) * 4;
+        let k_tok_bytes = u64::from(config.k_tok_floats) * 4;
+        let v_tok_bytes = u64::from(config.v_tok_floats) * 4;
+        let kva_tok_bytes = u64::from((config.kv_lora_rank + config.qk_rope_head_dim).max(4)) * 4;
+        let ckv_tok_bytes = u64::from(config.kv_lora_rank.max(4)) * 4;
+        let knv_tok_bytes =
+            u64::from((config.num_attention_heads * (config.qk_nope_head_dim + config.v_head_dim)).max(4)) * 4;
+        let mlp_dim = config
+            .intermediate_size
+            .max(config.moe_intermediate_size)
+            .max(config.shared_intermediate_size);
         let mlp_tok_bytes = u64::from(mlp_dim) * 4;
         let vocab_tok_bytes = u64::from(config.vocab_size) * 4;
 
         let (off_x, sz_x) = alloc_act(b16 * x_tok_bytes);
         let (off_norm, sz_norm) = alloc_act(b16 * x_tok_bytes);
         let (off_q, sz_q) = alloc_act(b16 * q_tok_bytes);
-        let (off_k_tmp, sz_k_tmp) = alloc_act(b16 * kv_tok_bytes);
-        let (off_v_tmp, sz_v_tmp) = alloc_act(b16 * kv_tok_bytes);
-        let (off_attn, sz_attn) = alloc_act(b16 * q_tok_bytes);
-        let mlp_slots = if config.is_moe {
-            (config.num_experts_per_tok as u64).max(MAX_MOE_PARALLEL_SLOTS as u64)
-        } else {
-            b16
-        };
+        let (off_k_tmp, sz_k_tmp) = alloc_act(b16 * k_tok_bytes);
+        let (off_v_tmp, sz_v_tmp) = alloc_act(b16 * v_tok_bytes);
+        let (off_attn, sz_attn) = alloc_act(b16 * o_in_tok_bytes);
+        let (off_kva, sz_kva) = alloc_act(if config.is_mla { b16 * kva_tok_bytes } else { 16 });
+        let (off_ckv_norm, sz_ckv_norm) = alloc_act(if config.is_mla { b16 * ckv_tok_bytes } else { 16 });
+        let (off_knv, sz_knv) = alloc_act(if config.is_mla { b16 * knv_tok_bytes } else { 16 });
+        let (off_inv_freq, sz_inv_freq) = alloc_act(128);
+        let mlp_slots = b16
+            .max(config.num_experts_per_tok as u64)
+            .max(MAX_MOE_PARALLEL_SLOTS as u64);
         let (off_gate, sz_gate) = alloc_act(mlp_slots * mlp_tok_bytes);
         let (off_up, sz_up) = alloc_act(mlp_slots * mlp_tok_bytes);
         let (off_mlp, sz_mlp) = alloc_act(mlp_slots * mlp_tok_bytes);
@@ -761,20 +1053,24 @@ impl NobleQwen3Engine {
         let mut v_q4_offs = Vec::with_capacity(config.num_hidden_layers);
         let mut v_m4_offs = Vec::with_capacity(config.num_hidden_layers);
         if kv_quant_q4 {
-            let blks_total = (max_seq as u64) * u64::from(config.num_key_value_heads) * 4;
-            let q_bytes = blks_total * 16; // 4 u32 per 32-elem block
-            let m_bytes = blks_total * 8;  // 1 vec2(scale, min) per 32-elem block
+            let k_blks_total = (max_seq as u64) * u64::from(config.k_q4_blks_per_tok);
+            let v_blks_total = (max_seq as u64) * u64::from(config.v_q4_blks_per_tok);
+            let kq_bytes = k_blks_total * 16;
+            let km_bytes = k_blks_total * 8;
+            let vq_bytes = v_blks_total * 16;
+            let vm_bytes = v_blks_total * 8;
             for _ in 0..config.num_hidden_layers {
-                k_q4_offs.push(alloc_act(q_bytes));
-                k_m4_offs.push(alloc_act(m_bytes));
-                v_q4_offs.push(alloc_act(q_bytes));
-                v_m4_offs.push(alloc_act(m_bytes));
+                k_q4_offs.push(alloc_act(kq_bytes));
+                k_m4_offs.push(alloc_act(km_bytes));
+                v_q4_offs.push(alloc_act(vq_bytes));
+                v_m4_offs.push(alloc_act(vm_bytes));
             }
         } else {
-            let kv_layer_bytes = (max_seq as u64) * kv_tok_bytes;
+            let k_layer_bytes = (max_seq as u64) * k_tok_bytes;
+            let v_layer_bytes = (max_seq as u64) * v_tok_bytes;
             for _ in 0..config.num_hidden_layers {
-                k_fp32_offs.push(alloc_act(kv_layer_bytes));
-                v_fp32_offs.push(alloc_act(kv_layer_bytes));
+                k_fp32_offs.push(alloc_act(k_layer_bytes));
+                v_fp32_offs.push(alloc_act(v_layer_bytes));
             }
         }
         config.kv_cache_bytes = act_cur - kv_start;
@@ -783,9 +1079,16 @@ impl NobleQwen3Engine {
         // zero-initializing prevents stale GPU pages from previous runs leaking into activations or KV.
         unsafe {
             std::ptr::write_bytes(act_buf.mapped, 0, act_cur as usize);
+            if !config.yarn_inv_freq.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    config.yarn_inv_freq.as_ptr(),
+                    act_buf.mapped.add(off_inv_freq as usize).cast::<f32>(),
+                    config.yarn_inv_freq.len().min(32),
+                );
+            }
         }
 
-        let max_sets = ((config.num_hidden_layers * 144) + 512) as u32;
+        let max_sets = ((config.num_hidden_layers * 220) + 512) as u32;
         let pool = vk.create_descriptor_pool(max_sets, max_sets * 10)?;
         let w_info = |name: &str| -> Result<VkDescriptorBufferInfo, String> {
             let t = tensors
@@ -808,6 +1111,10 @@ impl NobleQwen3Engine {
         let bktmp = a_info(off_k_tmp, sz_k_tmp);
         let bvtmp = a_info(off_v_tmp, sz_v_tmp);
         let battn = a_info(off_attn, sz_attn);
+        let bkva = a_info(off_kva, sz_kva);
+        let bckv_norm = a_info(off_ckv_norm, sz_ckv_norm);
+        let bknv = a_info(off_knv, sz_knv);
+        let binv_freq = a_info(off_inv_freq, sz_inv_freq);
         let bgate = a_info(off_gate, sz_gate);
         let bup = a_info(off_up, sz_up);
         let bmlp = a_info(off_mlp, sz_mlp);
@@ -831,13 +1138,25 @@ impl NobleQwen3Engine {
             .map(|t| a_info(off_q + (t as u64) * q_tok_bytes, q_tok_bytes))
             .collect();
         let bktmp_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
-            .map(|t| a_info(off_k_tmp + (t as u64) * kv_tok_bytes, kv_tok_bytes))
+            .map(|t| a_info(off_k_tmp + (t as u64) * k_tok_bytes, k_tok_bytes))
             .collect();
         let bvtmp_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
-            .map(|t| a_info(off_v_tmp + (t as u64) * kv_tok_bytes, kv_tok_bytes))
+            .map(|t| a_info(off_v_tmp + (t as u64) * v_tok_bytes, v_tok_bytes))
             .collect();
         let battn_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
-            .map(|t| a_info(off_attn + (t as u64) * q_tok_bytes, q_tok_bytes))
+            .map(|t| a_info(off_attn + (t as u64) * o_in_tok_bytes, o_in_tok_bytes))
+            .collect();
+        let bkva_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
+            .map(|t| a_info(off_kva + (t as u64) * kva_tok_bytes, kva_tok_bytes))
+            .collect();
+        let bkva_ckv_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
+            .map(|t| a_info(off_kva + (t as u64) * kva_tok_bytes, ckv_tok_bytes))
+            .collect();
+        let bckv_norm_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
+            .map(|t| a_info(off_ckv_norm + (t as u64) * ckv_tok_bytes, ckv_tok_bytes))
+            .collect();
+        let bknv_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
+            .map(|t| a_info(off_knv + (t as u64) * knv_tok_bytes, knv_tok_bytes))
             .collect();
 
         let mk_q4 = |prefix: &str,
@@ -919,77 +1238,158 @@ impl NobleQwen3Engine {
             let p = format!("model.layers.{l}");
             let in_norm_w = w_info(&format!("{p}.input_layernorm.weight"))?;
             let post_norm_w = w_info(&format!("{p}.post_attention_layernorm.weight"))?;
-            let (q_norm_w, k_norm_w) = if config.has_qk_norm {
-                (
-                    w_info(&format!("{p}.self_attn.q_norm.weight"))?,
-                    w_info(&format!("{p}.self_attn.k_norm.weight"))?,
-                )
-            } else {
-                (in_norm_w, in_norm_w)
-            };
 
             let mut input_norm_v = Vec::with_capacity(PREFILL_BATCH);
             let mut post_norm_v = Vec::with_capacity(PREFILL_BATCH);
-            let mut q_rope_v = Vec::with_capacity(MAX_CONT_BATCH);
-            let mut k_rope_v = Vec::with_capacity(MAX_CONT_BATCH);
-            let mut k_q4_v = Vec::with_capacity(MAX_CONT_BATCH);
-            let mut v_q4_v = Vec::with_capacity(MAX_CONT_BATCH);
-            let mut gqa_attn_v = Vec::with_capacity(PREFILL_BATCH);
-
+            for t in 0..PREFILL_BATCH {
+                input_norm_v.push(vk.alloc_and_write_set(pool, pipe_rmsnorm_vec4.set_layout, &[bx_t[t], in_norm_w, bnorm_t[t]])?);
+                post_norm_v.push(vk.alloc_and_write_set(pool, pipe_rmsnorm_vec4.set_layout, &[bx_t[t], post_norm_w, bnorm_t[t]])?);
+            }
             let input_norm_batch = vk.alloc_and_write_set(pool, pipe_rmsnorm_batch.set_layout, &[bx, in_norm_w, bnorm])?;
             let post_norm_batch = vk.alloc_and_write_set(pool, pipe_rmsnorm_batch.set_layout, &[bx, post_norm_w, bnorm])?;
 
-            let v_proj_dst = if kv_quant_q4 {
-                bvtmp
-            } else {
-                a_info(v_fp32_offs[l].0, v_fp32_offs[l].1)
-            };
+            let attn = if config.is_mla {
+                let kv_a_norm_w = w_info(&format!("{p}.self_attn.kv_a_layernorm.weight"))?;
+                let mut kv_a_norm_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut rope_kv_pack_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut k_q4_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut v_q4_v = Vec::with_capacity(MAX_CONT_BATCH);
 
-            let gqa_attn_batch = if kv_quant_q4 {
-                let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
-                let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
-                let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
-                let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
-                Some(vk.alloc_and_write_set(
-                    pool,
-                    pipe_gqa_flash8_q4kv_batch.set_layout,
-                    &[bq, bkq, bkm, bvq, bvm, battn, bslot_meta],
-                )?)
-            } else {
-                None
-            };
-
-            for t in 0..MAX_CONT_BATCH {
-                q_rope_v.push(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bq_t[t], q_norm_w, bq_t[t]])?);
-                if kv_quant_q4 {
+                let (mla_attn_fp32, mla_attn_q4_batch) = if kv_quant_q4 {
                     let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
                     let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
                     let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
                     let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
-                    k_rope_v.push(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bktmp_t[t], k_norm_w, bktmp_t[t]])?);
-                    k_q4_v.push(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bktmp_t[t], bkq, bkm])?);
-                    v_q4_v.push(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bvtmp_t[t], bvq, bvm])?);
-                    if t < PREFILL_BATCH {
-                        gqa_attn_v.push(vk.alloc_and_write_set(pool, pipe_gqa_flash8_q4kv.set_layout, &[bq_t[t], bkq, bkm, bvq, bvm, battn_t[t]])?);
+                    for t in 0..MAX_CONT_BATCH {
+                        kv_a_norm_v.push(vk.alloc_and_write_set(
+                            pool,
+                            pipe_rmsnorm_vec4.set_layout,
+                            &[bkva_ckv_t[t], kv_a_norm_w, bckv_norm_t[t]],
+                        )?);
+                        rope_kv_pack_v.push(vk.alloc_and_write_set(
+                            pool,
+                            pipe_mla_qk_rope_pack.set_layout,
+                            &[bq_t[t], bknv_t[t], bkva_t[t], binv_freq, bktmp_t[t], bvtmp_t[t]],
+                        )?);
+                        k_q4_v.push(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bktmp_t[t], bkq, bkm])?);
+                        v_q4_v.push(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bvtmp_t[t], bvq, bvm])?);
                     }
+                    let batch_set = vk.alloc_and_write_set(
+                        pool,
+                        pipe_mla_attn_q4_batch.set_layout,
+                        &[bq, bkq, bkm, bvq, bvm, battn, bslot_meta],
+                    )?;
+                    (None, Some(batch_set))
                 } else {
                     let bk_cache = a_info(k_fp32_offs[l].0, k_fp32_offs[l].1);
                     let bv_cache = a_info(v_fp32_offs[l].0, v_fp32_offs[l].1);
-                    k_rope_v.push(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bktmp_t[t], k_norm_w, bk_cache])?);
-                    if t < PREFILL_BATCH {
-                        gqa_attn_v.push(vk.alloc_and_write_set(pool, pipe_gqa_flash8_d128.set_layout, &[bq_t[t], bk_cache, bv_cache, battn_t[t]])?);
+                    for t in 0..MAX_CONT_BATCH {
+                        kv_a_norm_v.push(vk.alloc_and_write_set(
+                            pool,
+                            pipe_rmsnorm_vec4.set_layout,
+                            &[bkva_ckv_t[t], kv_a_norm_w, bckv_norm_t[t]],
+                        )?);
+                        rope_kv_pack_v.push(vk.alloc_and_write_set(
+                            pool,
+                            pipe_mla_qk_rope_pack.set_layout,
+                            &[bq_t[t], bknv_t[t], bkva_t[t], binv_freq, bk_cache, bv_cache],
+                        )?);
+                    }
+                    let fp32_set = vk.alloc_and_write_set(
+                        pool,
+                        pipe_mla_attn_fp32.set_layout,
+                        &[bq_t[0], bk_cache, bv_cache, battn_t[0]],
+                    )?;
+                    (Some(fp32_set), None)
+                };
+
+                LayerAttn::Mla {
+                    q_proj: mk_q4(&format!("{p}.self_attn.q_proj"), bnorm, bq)?,
+                    kv_a_proj: mk_q4(&format!("{p}.self_attn.kv_a_proj_with_mqa"), bnorm, bkva)?,
+                    kv_a_norm: kv_a_norm_v,
+                    kv_b_proj: mk_q4(&format!("{p}.self_attn.kv_b_proj"), bckv_norm, bknv)?,
+                    rope_kv_pack: rope_kv_pack_v,
+                    k_quant_q4: if kv_quant_q4 { Some(k_q4_v) } else { None },
+                    v_quant_q4: if kv_quant_q4 { Some(v_q4_v) } else { None },
+                    mla_attn_fp32,
+                    mla_attn_q4_batch,
+                }
+            } else {
+                let (q_norm_w, k_norm_w) = if config.has_qk_norm {
+                    (
+                        w_info(&format!("{p}.self_attn.q_norm.weight"))?,
+                        w_info(&format!("{p}.self_attn.k_norm.weight"))?,
+                    )
+                } else {
+                    (in_norm_w, in_norm_w)
+                };
+                let mut q_rope_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut k_rope_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut k_q4_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut v_q4_v = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut gqa_attn_v = Vec::with_capacity(PREFILL_BATCH);
+
+                let v_proj_dst = if kv_quant_q4 {
+                    bvtmp
+                } else {
+                    a_info(v_fp32_offs[l].0, v_fp32_offs[l].1)
+                };
+
+                let gqa_attn_batch = if kv_quant_q4 {
+                    let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
+                    let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
+                    let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
+                    let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
+                    Some(vk.alloc_and_write_set(
+                        pool,
+                        pipe_gqa_flash8_q4kv_batch.set_layout,
+                        &[bq, bkq, bkm, bvq, bvm, battn, bslot_meta],
+                    )?)
+                } else {
+                    None
+                };
+
+                for t in 0..MAX_CONT_BATCH {
+                    q_rope_v.push(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bq_t[t], q_norm_w, bq_t[t]])?);
+                    if kv_quant_q4 {
+                        let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
+                        let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
+                        let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
+                        let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
+                        k_rope_v.push(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bktmp_t[t], k_norm_w, bktmp_t[t]])?);
+                        k_q4_v.push(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bktmp_t[t], bkq, bkm])?);
+                        v_q4_v.push(vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bvtmp_t[t], bvq, bvm])?);
+                        if t < PREFILL_BATCH {
+                            gqa_attn_v.push(vk.alloc_and_write_set(pool, pipe_gqa_flash8_q4kv.set_layout, &[bq_t[t], bkq, bkm, bvq, bvm, battn_t[t]])?);
+                        }
+                    } else {
+                        let bk_cache = a_info(k_fp32_offs[l].0, k_fp32_offs[l].1);
+                        let bv_cache = a_info(v_fp32_offs[l].0, v_fp32_offs[l].1);
+                        k_rope_v.push(vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bktmp_t[t], k_norm_w, bk_cache])?);
+                        if t < PREFILL_BATCH {
+                            gqa_attn_v.push(vk.alloc_and_write_set(pool, pipe_gqa_flash8_d128.set_layout, &[bq_t[t], bk_cache, bv_cache, battn_t[t]])?);
+                        }
                     }
                 }
-                if t < PREFILL_BATCH {
-                    input_norm_v.push(vk.alloc_and_write_set(pool, pipe_rmsnorm_vec4.set_layout, &[bx_t[t], in_norm_w, bnorm_t[t]])?);
-                    post_norm_v.push(vk.alloc_and_write_set(pool, pipe_rmsnorm_vec4.set_layout, &[bx_t[t], post_norm_w, bnorm_t[t]])?);
-                }
-            }
 
-            let mlp = if config.is_moe {
+                LayerAttn::Gqa {
+                    q_proj: mk_q4(&format!("{p}.self_attn.q_proj"), bnorm, bq)?,
+                    k_proj: mk_q4(&format!("{p}.self_attn.k_proj"), bnorm, bktmp)?,
+                    v_proj: mk_q4(&format!("{p}.self_attn.v_proj"), bnorm, v_proj_dst)?,
+                    q_rope: q_rope_v,
+                    k_rope: k_rope_v,
+                    k_quant_q4: if kv_quant_q4 { Some(k_q4_v) } else { None },
+                    v_quant_q4: if kv_quant_q4 { Some(v_q4_v) } else { None },
+                    gqa_attn: gqa_attn_v.try_into().map_err(|_| "gqa_attn len")?,
+                    gqa_attn_batch,
+                }
+            };
+
+            let layer_is_moe = config.is_moe
+                && tensors.contains_key(&format!("{p}.mlp.switch_mlp.gate_proj.weight"));
+            let mlp = if layer_is_moe {
                 let rw = w_info(&format!("{p}.mlp.gate.weight"))?;
-                let rs = w_info(&format!("{p}.mlp.gate.scales"))?;
-                let rb = w_info(&format!("{p}.mlp.gate.biases"))?;
+                let router_is_bf16 = !tensors.contains_key(&format!("{p}.mlp.gate.scales"));
                 let gate_w = w_info(&format!("{p}.mlp.switch_mlp.gate_proj.weight"))?;
                 let gate_s = w_info(&format!("{p}.mlp.switch_mlp.gate_proj.scales"))?;
                 let gate_b = w_info(&format!("{p}.mlp.switch_mlp.gate_proj.biases"))?;
@@ -999,17 +1399,30 @@ impl NobleQwen3Engine {
                 let down_w = w_info(&format!("{p}.mlp.switch_mlp.down_proj.weight"))?;
                 let down_s = w_info(&format!("{p}.mlp.switch_mlp.down_proj.scales"))?;
                 let down_b = w_info(&format!("{p}.mlp.switch_mlp.down_proj.biases"))?;
-                let bmlp_moe = a_info(off_mlp, u64::from(config.num_experts_per_tok) * mlp_tok_bytes);
+                let bmlp_moe = a_info(
+                    off_mlp,
+                    u64::from(config.num_experts_per_tok) * u64::from(config.moe_intermediate_size) * 4,
+                );
 
-                let mut router_q8_b = Vec::with_capacity(MAX_CONT_BATCH);
+                let mut router_b = Vec::with_capacity(MAX_CONT_BATCH);
                 let mut fused_gate_up_b = Vec::with_capacity(MAX_CONT_BATCH);
                 let mut fused_down_b = Vec::with_capacity(MAX_CONT_BATCH);
                 for b in 0..MAX_CONT_BATCH {
-                    router_q8_b.push(vk.alloc_and_write_set(
-                        pool,
-                        pipe_q8_gemv.set_layout,
-                        &[bnorm_t[b], rw, rs, rb, brouter],
-                    )?);
+                    if router_is_bf16 {
+                        router_b.push(vk.alloc_and_write_set(
+                            pool,
+                            pipe_bf16_gemv.set_layout,
+                            &[bnorm_t[b], rw, brouter],
+                        )?);
+                    } else {
+                        let rs = w_info(&format!("{p}.mlp.gate.scales"))?;
+                        let rb = w_info(&format!("{p}.mlp.gate.biases"))?;
+                        router_b.push(vk.alloc_and_write_set(
+                            pool,
+                            pipe_q8_gemv.set_layout,
+                            &[bnorm_t[b], rw, rs, rb, brouter],
+                        )?);
+                    }
                     fused_gate_up_b.push(vk.alloc_and_write_set(
                         pool,
                         pipe_moe_fused_gate_up.set_layout,
@@ -1021,7 +1434,40 @@ impl NobleQwen3Engine {
                         &[bmlp_moe, down_w, down_s, down_b, bx_t[b], beids, bewts],
                     )?);
                 }
-                LayerMlp::Moe { router_q8_b, fused_gate_up_b, fused_down_b }
+
+                let shared_experts =
+                    if tensors.contains_key(&format!("{p}.mlp.shared_experts.gate_proj.weight")) {
+                        let fused_gate_up_swiglu = vk.alloc_and_write_set(
+                            pool,
+                            pipe_fused_gate_up_swiglu_1row.set_layout,
+                            &[
+                                bnorm_t[0],
+                                w_info(&format!("{p}.mlp.shared_experts.gate_proj.weight"))?,
+                                w_info(&format!("{p}.mlp.shared_experts.gate_proj.scales"))?,
+                                w_info(&format!("{p}.mlp.shared_experts.gate_proj.biases"))?,
+                                w_info(&format!("{p}.mlp.shared_experts.up_proj.weight"))?,
+                                w_info(&format!("{p}.mlp.shared_experts.up_proj.scales"))?,
+                                w_info(&format!("{p}.mlp.shared_experts.up_proj.biases"))?,
+                                bmlp,
+                            ],
+                        )?;
+                        Some(SharedExpertsSets {
+                            fused_gate_up_swiglu,
+                            gate_proj: mk_q4(&format!("{p}.mlp.shared_experts.gate_proj"), bnorm, bgate)?,
+                            up_proj: mk_q4(&format!("{p}.mlp.shared_experts.up_proj"), bnorm, bup)?,
+                            down_proj: mk_q4(&format!("{p}.mlp.shared_experts.down_proj"), bmlp, bx)?,
+                        })
+                    } else {
+                        None
+                    };
+
+                LayerMlp::Moe {
+                    router_is_bf16,
+                    router_b,
+                    fused_gate_up_b,
+                    fused_down_b,
+                    shared_experts,
+                }
             } else {
                 let fused_gate_up_swiglu = vk.alloc_and_write_set(
                     pool,
@@ -1048,15 +1494,7 @@ impl NobleQwen3Engine {
             layers.push(LayerSets {
                 input_norm: input_norm_v.try_into().map_err(|_| "in_norm len")?,
                 input_norm_batch,
-                q_proj: mk_q4(&format!("{p}.self_attn.q_proj"), bnorm, bq)?,
-                k_proj: mk_q4(&format!("{p}.self_attn.k_proj"), bnorm, bktmp)?,
-                v_proj: mk_q4(&format!("{p}.self_attn.v_proj"), bnorm, v_proj_dst)?,
-                q_rope: q_rope_v,
-                k_rope: k_rope_v,
-                k_quant_q4: if kv_quant_q4 { Some(k_q4_v) } else { None },
-                v_quant_q4: if kv_quant_q4 { Some(v_q4_v) } else { None },
-                gqa_attn: gqa_attn_v.try_into().map_err(|_| "gqa_attn len")?,
-                gqa_attn_batch,
+                attn,
                 o_proj: mk_q4(&format!("{p}.self_attn.o_proj"), battn, bx)?,
                 post_norm: post_norm_v.try_into().map_err(|_| "post_norm len")?,
                 post_norm_batch,
@@ -1065,24 +1503,28 @@ impl NobleQwen3Engine {
         }
 
         eprintln!(
-            "[onix-noble-qwen3-serve] Wave 1-3 universal model loaded: type={} moe={}({}E/top{}/q{}) layers={} H={} I={} heads={}/{} d={} vocab={} theta={} untied_lm={} qk_norm={} kv_q4={} ({:.1}MB KV) shards={} chunks={} weights={:.2}GB rms=arch{} rope=arch{} gqa=arch{} mlp=arch{} prefill4={} max_batch={}",
+            "[onix-noble-qwen3-serve] Wave 8 universal model loaded: type={} mla={} moe={}({}E/top{}/sh{}/q{}) layers={} H={} I={} heads={}/{} dqk={} dv={} vocab={} scale={:.5} untied_lm={} qk_norm={} kv_q4={} ({:.1}MB KV) coopmat={} shards={} chunks={} weights={:.2}GB rms=arch{} rope=arch{} attn=arch{} mlp=arch{} prefill4={} max_batch={}",
             config.model_type,
+            config.is_mla,
             config.is_moe,
             config.num_experts,
             config.num_experts_per_tok,
+            config.n_shared_experts,
             config.moe_expert_bits,
             config.num_hidden_layers,
             config.hidden_size,
             mlp_dim,
             config.num_attention_heads,
             config.num_key_value_heads,
-            config.head_dim,
+            config.qk_head_dim,
+            config.v_head_dim,
             config.vocab_size,
-            config.rope_theta,
+            config.attn_scale,
             config.untied_lm_head_active,
             config.has_qk_norm,
             config.kv_quant_q4,
             (config.kv_cache_bytes as f64) / (1024.0 * 1024.0),
+            config.coopmat_enabled,
             config.shard_count,
             config.weight_buffer_chunks,
             (config.weights_arena_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
@@ -1124,6 +1566,7 @@ impl NobleQwen3Engine {
             pipe_q4_gemm_prefill4,
             pipe_q4_gemm_batch,
             pipe_q4_gemm_batch16,
+            pipe_coopmat_q4_gemm_batch16,
             pipe_rmsnorm_reg_vec4_2560,
             pipe_rmsnorm_reg_vec4_4096,
             pipe_rmsnorm_vec4,
@@ -1135,6 +1578,10 @@ impl NobleQwen3Engine {
             pipe_kv_quant_q4,
             pipe_gqa_flash8_q4kv,
             pipe_gqa_flash8_q4kv_batch,
+            pipe_bf16_gemv,
+            pipe_mla_qk_rope_pack,
+            pipe_mla_attn_fp32,
+            pipe_mla_attn_q4_batch,
             pipe_swiglu,
             pipe_embed_q4,
             pipe_argmax_vec4,
@@ -1210,9 +1657,8 @@ impl NobleQwen3Engine {
     }
 
     #[inline]
-    fn dispatch_fused_mlp(&self, set: VkDescriptorSet) {
+    fn dispatch_fused_mlp_dim(&self, set: VkDescriptorSet, inter: u32) {
         let arch = self.fused_mlp_override.unwrap_or(self.config.selected_fused_mlp_arch_id);
-        let inter = self.config.intermediate_size;
         let hidden = self.config.hidden_size;
         match arch {
             NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4 => {
@@ -1227,14 +1673,72 @@ impl NobleQwen3Engine {
         }
     }
 
+    #[inline]
+    fn coopmat_batch_active(&self, batch: usize) -> bool {
+        if self.pipe_coopmat_q4_gemm_batch16.is_none() {
+            return false;
+        }
+        match std::env::var("NOBLE_COOPMAT").as_deref() {
+            Ok("0") => false,
+            Ok("always") => batch >= 1,
+            Ok("1") => batch >= 8,
+            _ => batch >= 16,
+        }
+    }
+
+    #[inline]
+    fn dispatch_q4_batch(
+        &self,
+        set: VkDescriptorSet,
+        n: u32,
+        k: u32,
+        batch: usize,
+        add_res: u32,
+        dst_off: u32,
+    ) {
+        let b_u32 = batch as u32;
+        let fb = (b_u32 << 1) | (add_res & 1);
+        if self.coopmat_batch_active(batch)
+            && let Some(ref coop_pipe) = self.pipe_coopmat_q4_gemm_batch16
+        {
+            self.vk.cmd_dispatch_pc4(
+                coop_pipe,
+                set,
+                [n, k, fb, dst_off],
+                1,
+                n.div_ceil(16),
+                b_u32.div_ceil(16),
+            );
+        } else if batch > 4 {
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_q4_gemm_batch16,
+                set,
+                [n, k, fb, dst_off],
+                1,
+                n.div_ceil(4),
+                b_u32.div_ceil(16),
+            );
+        } else {
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_q4_gemm_batch,
+                set,
+                [n, k, fb, dst_off],
+                1,
+                n.div_ceil(4),
+                b_u32.div_ceil(4),
+            );
+        }
+    }
+
     fn record_token_pass(&self, token_id: u32, pos: u32, compute_logits: bool) -> u64 {
         let cfg = &self.config;
         let eps_bits = cfg.rms_norm_eps.to_bits();
         let half_dim = f64::from(cfg.head_dim) / 2.0;
         let nlt_bits = (-(cfg.rope_theta.ln() / half_dim) as f32).to_bits();
-        let attn_scale_bits = (1.0_f32 / (cfg.head_dim as f32).sqrt()).to_bits();
+        let attn_scale_bits = cfg.attn_scale.to_bits();
         let kv_pos_off = if cfg.kv_quant_q4 { 0 } else { pos * cfg.kv_dim };
-        let q4_blk_base = pos * cfg.num_key_value_heads * 4;
+        let k_q4_blk_base = pos * cfg.k_q4_blks_per_tok;
+        let v_q4_blk_base = pos * cfg.v_q4_blks_per_tok;
         let rms_pipe = self.rmsnorm_pipe();
         let rope_pipe = self.rope_pipe();
         let gqa_pipe = self.gqa_pipe();
@@ -1248,28 +1752,104 @@ impl NobleQwen3Engine {
             self.vk.cmd_dispatch_pc4(rms_pipe, layer.input_norm[0], [cfg.hidden_size, eps_bits, 0, 0], 1, 1, 1);
             self.vk.cmd_barrier();
 
-            self.dispatch_q4_gemv(layer.q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
-            self.dispatch_q4_gemv(layer.k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
-            self.dispatch_q4_gemv(layer.v_proj, cfg.kv_dim, cfg.hidden_size, 0, kv_pos_off);
-            self.vk.cmd_barrier();
+            match &layer.attn {
+                LayerAttn::Gqa {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    q_rope,
+                    k_rope,
+                    k_quant_q4,
+                    v_quant_q4,
+                    gqa_attn,
+                    ..
+                } => {
+                    self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
+                    self.dispatch_q4_gemv(*k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                    self.dispatch_q4_gemv(*v_proj, cfg.kv_dim, cfg.hidden_size, 0, kv_pos_off);
+                    self.vk.cmd_barrier();
 
-            self.vk.cmd_dispatch_pc4(rope_pipe, layer.q_rope[0], [pos, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
-            self.vk.cmd_dispatch_pc4(rope_pipe, layer.k_rope[0], [pos, eps_bits, nlt_bits, kv_pos_off], cfg.num_key_value_heads, 1, 1);
-            self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(rope_pipe, q_rope[0], [pos, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
+                    self.vk.cmd_dispatch_pc4(rope_pipe, k_rope[0], [pos, eps_bits, nlt_bits, kv_pos_off], cfg.num_key_value_heads, 1, 1);
+                    self.vk.cmd_barrier();
 
-            if let (Some(kq), Some(vq)) = (&layer.k_quant_q4, &layer.v_quant_q4) {
-                let n_blks = cfg.num_key_value_heads * 4;
-                self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[0], [0, q4_blk_base, 0, 0], n_blks, 1, 1);
-                self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[0], [0, q4_blk_base, 0, 0], n_blks, 1, 1);
-                self.vk.cmd_barrier();
-                dispatches += 2;
+                    if let (Some(kq), Some(vq)) = (k_quant_q4, v_quant_q4) {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[0], [0, k_q4_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[0], [0, v_q4_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                        self.vk.cmd_barrier();
+                        dispatches += 2;
+                    }
+
+                    let gqa_arg1 = if cfg.kv_quant_q4 { cfg.num_key_value_heads } else { cfg.kv_dim };
+                    self.vk.cmd_dispatch_pc4(gqa_pipe, gqa_attn[0], [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                    self.vk.cmd_barrier();
+                    dispatches += 7;
+                }
+                LayerAttn::Mla {
+                    q_proj,
+                    kv_a_proj,
+                    kv_a_norm,
+                    kv_b_proj,
+                    rope_kv_pack,
+                    k_quant_q4,
+                    v_quant_q4,
+                    mla_attn_fp32,
+                    mla_attn_q4_batch,
+                } => {
+                    let kva_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+                    let kvb_dim = cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+                    self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
+                    self.dispatch_q4_gemv(*kv_a_proj, kva_dim, cfg.hidden_size, 0, 0);
+                    self.vk.cmd_barrier();
+
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_vec4, kv_a_norm[0], [cfg.kv_lora_rank, eps_bits, 0, 0], 1, 1, 1);
+                    self.vk.cmd_barrier();
+
+                    self.dispatch_q4_gemv(*kv_b_proj, kvb_dim, cfg.kv_lora_rank, 0, 0);
+                    self.vk.cmd_barrier();
+
+                    let kv_write_slot = if cfg.kv_quant_q4 { 0 } else { pos };
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_mla_qk_rope_pack,
+                        rope_kv_pack[0],
+                        [pos, cfg.num_attention_heads, kv_write_slot, cfg.kv_lora_rank],
+                        cfg.num_attention_heads,
+                        1,
+                        1,
+                    );
+                    self.vk.cmd_barrier();
+
+                    if let (Some(kq), Some(vq), Some(attn_q4)) = (k_quant_q4, v_quant_q4, mla_attn_q4_batch) {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[0], [0, k_q4_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[0], [0, v_q4_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                        self.vk.cmd_barrier();
+                        // pc[1] = pos + 1 overrides slot_meta for zero-race single-submit prefill!
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_attn_q4_batch,
+                            *attn_q4,
+                            [cfg.num_attention_heads, pos + 1, 0, attn_scale_bits],
+                            cfg.num_attention_heads,
+                            1,
+                            1,
+                        );
+                        self.vk.cmd_barrier();
+                        dispatches += 9;
+                    } else if let Some(attn_fp32) = mla_attn_fp32 {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_attn_fp32,
+                            *attn_fp32,
+                            [pos + 1, cfg.num_attention_heads, 0, attn_scale_bits],
+                            cfg.num_attention_heads,
+                            1,
+                            1,
+                        );
+                        self.vk.cmd_barrier();
+                        dispatches += 7;
+                    }
+                }
             }
 
-            let gqa_arg1 = if cfg.kv_quant_q4 { cfg.num_key_value_heads } else { cfg.kv_dim };
-            self.vk.cmd_dispatch_pc4(gqa_pipe, layer.gqa_attn[0], [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
-            self.vk.cmd_barrier();
-
-            self.dispatch_q4_gemv(layer.o_proj, cfg.hidden_size, cfg.q_dim, 1, 0);
+            self.dispatch_q4_gemv(layer.o_proj, cfg.hidden_size, cfg.o_in_dim, 1, 0);
             self.vk.cmd_barrier();
 
             self.vk.cmd_dispatch_pc4(rms_pipe, layer.post_norm[0], [cfg.hidden_size, eps_bits, 0, 0], 1, 1, 1);
@@ -1277,17 +1857,25 @@ impl NobleQwen3Engine {
 
             match &layer.mlp {
                 LayerMlp::Dense { fused_gate_up_swiglu, down_proj, .. } => {
-                    self.dispatch_fused_mlp(*fused_gate_up_swiglu);
+                    self.dispatch_fused_mlp_dim(*fused_gate_up_swiglu, cfg.intermediate_size);
                     self.vk.cmd_barrier();
                     self.dispatch_q4_gemv(*down_proj, cfg.hidden_size, cfg.intermediate_size, 1, 0);
                     self.vk.cmd_barrier();
-                    dispatches += 11;
+                    dispatches += 4;
                 }
-                LayerMlp::Moe { router_q8_b, fused_gate_up_b, fused_down_b } => {
-                    // 1. Q8 router GEMV (`arch_id = 40`): bnorm -> router_logits[0..num_experts]
-                    self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, router_q8_b[0], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                LayerMlp::Moe {
+                    router_is_bf16,
+                    router_b,
+                    fused_gate_up_b,
+                    fused_down_b,
+                    shared_experts,
+                } => {
+                    if *router_is_bf16 {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, router_b[0], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(4), 1);
+                    } else {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, router_b[0], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                    }
                     self.vk.cmd_barrier();
-                    // 2. On-GPU Softmax + Top-K router (`arch_id = 31`)
                     if let Some(rt_set) = self.set_moe_router_topk {
                         self.vk.cmd_dispatch_pc4(
                             &self.pipe_moe_topk_router,
@@ -1299,7 +1887,6 @@ impl NobleQwen3Engine {
                         );
                     }
                     self.vk.cmd_barrier();
-                    // 3. Wave 1A/3: 1-dispatch fused MoE Gate+Up+SwiGLU (`grid.z = top_k`, arch_id=41/46)
                     let m_inter = cfg.moe_intermediate_size;
                     let top_k = cfg.num_experts_per_tok;
                     self.vk.cmd_dispatch_pc4(
@@ -1311,7 +1898,6 @@ impl NobleQwen3Engine {
                         top_k,
                     );
                     self.vk.cmd_barrier();
-                    // 4. Wave 1A/3: 1-dispatch fused MoE weighted-sum Down (`arch_id=42/47`, -384 barriers/tok!)
                     self.vk.cmd_dispatch_pc4(
                         &self.pipe_moe_fused_down,
                         fused_down_b[0],
@@ -1321,7 +1907,15 @@ impl NobleQwen3Engine {
                         1,
                     );
                     self.vk.cmd_barrier();
-                    dispatches += 13;
+                    dispatches += 6;
+
+                    if let Some(sh) = shared_experts {
+                        self.dispatch_fused_mlp_dim(sh.fused_gate_up_swiglu, cfg.shared_intermediate_size);
+                        self.vk.cmd_barrier();
+                        self.dispatch_q4_gemv(sh.down_proj, cfg.hidden_size, cfg.shared_intermediate_size, 1, 0);
+                        self.vk.cmd_barrier();
+                        dispatches += 2;
+                    }
                 }
             }
         }
@@ -1361,36 +1955,49 @@ impl NobleQwen3Engine {
             }
             self.vk.cmd_barrier();
 
-            self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, layer.q_proj, [cfg.q_dim, cfg.hidden_size, 0, 0], 1, cfg.q_dim.div_ceil(4), 1);
-            self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, layer.k_proj, [cfg.kv_dim, cfg.hidden_size, 0, 0], 1, cfg.kv_dim.div_ceil(4), 1);
-            self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, layer.v_proj, [cfg.kv_dim, cfg.hidden_size, 0, kv_pos_off], 1, cfg.kv_dim.div_ceil(4), 1);
-            self.vk.cmd_barrier();
+            if let LayerAttn::Gqa {
+                q_proj,
+                k_proj,
+                v_proj,
+                q_rope,
+                k_rope,
+                k_quant_q4,
+                v_quant_q4,
+                gqa_attn,
+                ..
+            } = &layer.attn
+            {
+                self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, *q_proj, [cfg.q_dim, cfg.hidden_size, 0, 0], 1, cfg.q_dim.div_ceil(4), 1);
+                self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, *k_proj, [cfg.kv_dim, cfg.hidden_size, 0, 0], 1, cfg.kv_dim.div_ceil(4), 1);
+                self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, *v_proj, [cfg.kv_dim, cfg.hidden_size, 0, kv_pos_off], 1, cfg.kv_dim.div_ceil(4), 1);
+                self.vk.cmd_barrier();
 
-            for t in 0..PREFILL_BATCH {
-                let pt = pos + (t as u32);
-                let k_off = if cfg.kv_quant_q4 { 0 } else { pt * cfg.kv_dim };
-                self.vk.cmd_dispatch_pc4(rope_pipe, layer.q_rope[t], [pt, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
-                self.vk.cmd_dispatch_pc4(rope_pipe, layer.k_rope[t], [pt, eps_bits, nlt_bits, k_off], cfg.num_key_value_heads, 1, 1);
-            }
-            self.vk.cmd_barrier();
-
-            if let (Some(kq), Some(vq)) = (&layer.k_quant_q4, &layer.v_quant_q4) {
-                let n_blks = cfg.num_key_value_heads * 4;
                 for t in 0..PREFILL_BATCH {
-                    let blk_base = (pos + (t as u32)) * n_blks;
-                    self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[t], [0, blk_base, 0, 0], n_blks, 1, 1);
-                    self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[t], [0, blk_base, 0, 0], n_blks, 1, 1);
+                    let pt = pos + (t as u32);
+                    let k_off = if cfg.kv_quant_q4 { 0 } else { pt * cfg.kv_dim };
+                    self.vk.cmd_dispatch_pc4(rope_pipe, q_rope[t], [pt, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
+                    self.vk.cmd_dispatch_pc4(rope_pipe, k_rope[t], [pt, eps_bits, nlt_bits, k_off], cfg.num_key_value_heads, 1, 1);
                 }
                 self.vk.cmd_barrier();
-                dispatches += (PREFILL_BATCH * 2) as u64;
-            }
 
-            let gqa_arg1 = if cfg.kv_quant_q4 { cfg.num_key_value_heads } else { cfg.kv_dim };
-            for t in 0..PREFILL_BATCH {
-                let pt = pos + (t as u32);
-                self.vk.cmd_dispatch_pc4(gqa_pipe, layer.gqa_attn[t], [pt + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                if let (Some(kq), Some(vq)) = (k_quant_q4, v_quant_q4) {
+                    let n_blks = cfg.num_key_value_heads * 4;
+                    for t in 0..PREFILL_BATCH {
+                        let blk_base = (pos + (t as u32)) * n_blks;
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[t], [0, blk_base, 0, 0], n_blks, 1, 1);
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[t], [0, blk_base, 0, 0], n_blks, 1, 1);
+                    }
+                    self.vk.cmd_barrier();
+                    dispatches += (PREFILL_BATCH * 2) as u64;
+                }
+
+                let gqa_arg1 = if cfg.kv_quant_q4 { cfg.num_key_value_heads } else { cfg.kv_dim };
+                for (t, &attn_set) in gqa_attn.iter().enumerate().take(PREFILL_BATCH) {
+                    let pt = pos + (t as u32);
+                    self.vk.cmd_dispatch_pc4(gqa_pipe, attn_set, [pt + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                }
+                self.vk.cmd_barrier();
             }
-            self.vk.cmd_barrier();
 
             self.vk.cmd_dispatch_pc4(&self.pipe_q4_gemm_prefill4, layer.o_proj, [cfg.hidden_size, cfg.q_dim, 1, 0], 1, cfg.hidden_size.div_ceil(4), 1);
             self.vk.cmd_barrier();
@@ -1504,36 +2111,39 @@ impl NobleQwen3Engine {
         if !self.config.kv_quant_q4 || prefix_len < RADIX_BLOCK_TOKENS {
             return None;
         }
-        let blks = prefix_len * (self.config.num_key_value_heads as usize) * 4;
-        let q_bytes = blks * 16;
-        let m_bytes = blks * 8;
+        let k_blks = prefix_len * (self.config.k_q4_blks_per_tok as usize);
+        let v_blks = prefix_len * (self.config.v_q4_blks_per_tok as usize);
+        let kq_bytes = k_blks * 16;
+        let km_bytes = k_blks * 8;
+        let vq_bytes = v_blks * 16;
+        let vm_bytes = v_blks * 8;
         let mut layers = Vec::with_capacity(self.config.num_hidden_layers);
         for l in 0..self.config.num_hidden_layers {
-            let mut kq = vec![0u8; q_bytes];
-            let mut km = vec![0u8; m_bytes];
-            let mut vq = vec![0u8; q_bytes];
-            let mut vm = vec![0u8; m_bytes];
-            // SAFETY: mapped coherent GPU buffer; `q_bytes/m_bytes <= layer allocation`.
+            let mut kq = vec![0u8; kq_bytes];
+            let mut km = vec![0u8; km_bytes];
+            let mut vq = vec![0u8; vq_bytes];
+            let mut vm = vec![0u8; vm_bytes];
+            // SAFETY: mapped coherent GPU buffer; byte lengths <= layer allocation.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.act_buf.mapped.add(self.k_q4_offs[l].0 as usize),
                     kq.as_mut_ptr(),
-                    q_bytes,
+                    kq_bytes,
                 );
                 std::ptr::copy_nonoverlapping(
                     self.act_buf.mapped.add(self.k_m4_offs[l].0 as usize),
                     km.as_mut_ptr(),
-                    m_bytes,
+                    km_bytes,
                 );
                 std::ptr::copy_nonoverlapping(
                     self.act_buf.mapped.add(self.v_q4_offs[l].0 as usize),
                     vq.as_mut_ptr(),
-                    q_bytes,
+                    vq_bytes,
                 );
                 std::ptr::copy_nonoverlapping(
                     self.act_buf.mapped.add(self.v_m4_offs[l].0 as usize),
                     vm.as_mut_ptr(),
-                    m_bytes,
+                    vm_bytes,
                 );
             }
             layers.push(CachedLayerQ4Kv { kq, km, vq, vm });
@@ -1639,17 +2249,9 @@ impl NobleQwen3Engine {
         let eps_bits = cfg.rms_norm_eps.to_bits();
         let half_dim = f64::from(cfg.head_dim) / 2.0;
         let nlt_bits = (-(cfg.rope_theta.ln() / half_dim) as f32).to_bits();
-        let attn_scale_bits = (1.0_f32 / (cfg.head_dim as f32).sqrt()).to_bits();
+        let attn_scale_bits = cfg.attn_scale.to_bits();
         let rope_pipe = self.rope_pipe();
         let b_u32 = batch as u32;
-        let (gemm_pipe, grid_z) = if batch > 4 {
-            (&self.pipe_q4_gemm_batch16, b_u32.div_ceil(16))
-        } else {
-            (&self.pipe_q4_gemm_batch, b_u32.div_ceil(4))
-        };
-        let fb_ow = b_u32 << 1;
-        let fb_res = (b_u32 << 1) | 1;
-        let n_blks = cfg.num_key_value_heads * 4;
         let mut dispatches = 0u64;
 
         self.vk.begin_cmd()?;
@@ -1670,40 +2272,117 @@ impl NobleQwen3Engine {
             self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, layer.input_norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
             self.vk.cmd_barrier();
 
-            self.vk.cmd_dispatch_pc4(gemm_pipe, layer.q_proj, [cfg.q_dim, cfg.hidden_size, fb_ow, 0], 1, cfg.q_dim.div_ceil(4), grid_z);
-            self.vk.cmd_dispatch_pc4(gemm_pipe, layer.k_proj, [cfg.kv_dim, cfg.hidden_size, fb_ow, 0], 1, cfg.kv_dim.div_ceil(4), grid_z);
-            self.vk.cmd_dispatch_pc4(gemm_pipe, layer.v_proj, [cfg.kv_dim, cfg.hidden_size, fb_ow, 0], 1, cfg.kv_dim.div_ceil(4), grid_z);
-            self.vk.cmd_barrier();
+            match &layer.attn {
+                LayerAttn::Gqa {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    q_rope,
+                    k_rope,
+                    k_quant_q4,
+                    v_quant_q4,
+                    gqa_attn_batch,
+                    ..
+                } => {
+                    self.dispatch_q4_batch(*q_proj, cfg.q_dim, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*k_proj, cfg.kv_dim, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*v_proj, cfg.kv_dim, cfg.hidden_size, batch, 0, 0);
+                    self.vk.cmd_barrier();
 
-            for (b, &pos_b) in positions.iter().enumerate().take(batch) {
-                self.vk.cmd_dispatch_pc4(rope_pipe, layer.q_rope[b], [pos_b, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
-                self.vk.cmd_dispatch_pc4(rope_pipe, layer.k_rope[b], [pos_b, eps_bits, nlt_bits, 0], cfg.num_key_value_heads, 1, 1);
+                    for (b, &pos_b) in positions.iter().enumerate().take(batch) {
+                        self.vk.cmd_dispatch_pc4(rope_pipe, q_rope[b], [pos_b, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
+                        self.vk.cmd_dispatch_pc4(rope_pipe, k_rope[b], [pos_b, eps_bits, nlt_bits, 0], cfg.num_key_value_heads, 1, 1);
+                    }
+                    self.vk.cmd_barrier();
+
+                    let (kq, vq) = (
+                        k_quant_q4.as_ref().expect("k_quant_q4"),
+                        v_quant_q4.as_ref().expect("v_quant_q4"),
+                    );
+                    for b in 0..batch {
+                        let k_blk_base = (kv_bases[b] + positions[b]) * cfg.k_q4_blks_per_tok;
+                        let v_blk_base = (kv_bases[b] + positions[b]) * cfg.v_q4_blks_per_tok;
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[b], [0, k_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[b], [0, v_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                    }
+                    self.vk.cmd_barrier();
+
+                    let gqa_set = gqa_attn_batch.expect("gqa_attn_batch");
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_gqa_flash8_q4kv_batch,
+                        gqa_set,
+                        [cfg.num_attention_heads, cfg.num_key_value_heads, cfg.gqa_ratio_shift, attn_scale_bits],
+                        cfg.num_attention_heads,
+                        1,
+                        b_u32,
+                    );
+                    self.vk.cmd_barrier();
+                    dispatches += 5 + (batch as u64) * 4;
+                }
+                LayerAttn::Mla {
+                    q_proj,
+                    kv_a_proj,
+                    kv_a_norm,
+                    kv_b_proj,
+                    rope_kv_pack,
+                    k_quant_q4,
+                    v_quant_q4,
+                    mla_attn_q4_batch,
+                    ..
+                } => {
+                    let kva_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+                    let kvb_dim = cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+                    self.dispatch_q4_batch(*q_proj, cfg.q_dim, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*kv_a_proj, kva_dim, cfg.hidden_size, batch, 0, 0);
+                    self.vk.cmd_barrier();
+
+                    for &norm_set in kv_a_norm.iter().take(batch) {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_vec4, norm_set, [cfg.kv_lora_rank, eps_bits, 0, 0], 1, 1, 1);
+                    }
+                    self.vk.cmd_barrier();
+
+                    self.dispatch_q4_batch(*kv_b_proj, kvb_dim, cfg.kv_lora_rank, batch, 0, 0);
+                    self.vk.cmd_barrier();
+
+                    for (b, &pos_b) in positions.iter().enumerate().take(batch) {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_qk_rope_pack,
+                            rope_kv_pack[b],
+                            [pos_b, cfg.num_attention_heads, 0, cfg.kv_lora_rank],
+                            cfg.num_attention_heads,
+                            1,
+                            1,
+                        );
+                    }
+                    self.vk.cmd_barrier();
+
+                    let (kq, vq) = (
+                        k_quant_q4.as_ref().expect("mla k_quant_q4"),
+                        v_quant_q4.as_ref().expect("mla v_quant_q4"),
+                    );
+                    for b in 0..batch {
+                        let k_blk_base = (kv_bases[b] + positions[b]) * cfg.k_q4_blks_per_tok;
+                        let v_blk_base = (kv_bases[b] + positions[b]) * cfg.v_q4_blks_per_tok;
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[b], [0, k_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
+                        self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[b], [0, v_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                    }
+                    self.vk.cmd_barrier();
+
+                    let mla_set = mla_attn_q4_batch.expect("mla_attn_q4_batch");
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_mla_attn_q4_batch,
+                        mla_set,
+                        [cfg.num_attention_heads, 0, 0, attn_scale_bits],
+                        cfg.num_attention_heads,
+                        1,
+                        b_u32,
+                    );
+                    self.vk.cmd_barrier();
+                    dispatches += 5 + (batch as u64) * 4;
+                }
             }
-            self.vk.cmd_barrier();
 
-            let (kq, vq) = (
-                layer.k_quant_q4.as_ref().expect("k_quant_q4"),
-                layer.v_quant_q4.as_ref().expect("v_quant_q4"),
-            );
-            for b in 0..batch {
-                let blk_base = (kv_bases[b] + positions[b]) * n_blks;
-                self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, kq[b], [0, blk_base, 0, 0], n_blks, 1, 1);
-                self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, vq[b], [0, blk_base, 0, 0], n_blks, 1, 1);
-            }
-            self.vk.cmd_barrier();
-
-            let gqa_set = layer.gqa_attn_batch.expect("gqa_attn_batch");
-            self.vk.cmd_dispatch_pc4(
-                &self.pipe_gqa_flash8_q4kv_batch,
-                gqa_set,
-                [cfg.num_attention_heads, cfg.num_key_value_heads, cfg.gqa_ratio_shift, attn_scale_bits],
-                cfg.num_attention_heads,
-                1,
-                b_u32,
-            );
-            self.vk.cmd_barrier();
-
-            self.vk.cmd_dispatch_pc4(gemm_pipe, layer.o_proj, [cfg.hidden_size, cfg.q_dim, fb_res, 0], 1, cfg.hidden_size.div_ceil(4), grid_z);
+            self.dispatch_q4_batch(layer.o_proj, cfg.hidden_size, cfg.o_in_dim, batch, 1, 0);
             self.vk.cmd_barrier();
 
             self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, layer.post_norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
@@ -1711,22 +2390,32 @@ impl NobleQwen3Engine {
 
             match &layer.mlp {
                 LayerMlp::Dense { gate_proj, up_proj, down_proj, .. } => {
-                    self.vk.cmd_dispatch_pc4(gemm_pipe, *gate_proj, [cfg.intermediate_size, cfg.hidden_size, fb_ow, 0], 1, cfg.intermediate_size.div_ceil(4), grid_z);
-                    self.vk.cmd_dispatch_pc4(gemm_pipe, *up_proj, [cfg.intermediate_size, cfg.hidden_size, fb_ow, 0], 1, cfg.intermediate_size.div_ceil(4), grid_z);
+                    self.dispatch_q4_batch(*gate_proj, cfg.intermediate_size, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*up_proj, cfg.intermediate_size, cfg.hidden_size, batch, 0, 0);
                     self.vk.cmd_barrier();
                     let sw_n = cfg.intermediate_size * b_u32;
                     self.vk.cmd_dispatch_pc4(&self.pipe_swiglu, self.set_swiglu_16, [sw_n, 0, 0, 0], sw_n.div_ceil(256), 1, 1);
                     self.vk.cmd_barrier();
-                    self.vk.cmd_dispatch_pc4(gemm_pipe, *down_proj, [cfg.hidden_size, cfg.intermediate_size, fb_res, 0], 1, cfg.hidden_size.div_ceil(4), grid_z);
+                    self.dispatch_q4_batch(*down_proj, cfg.hidden_size, cfg.intermediate_size, batch, 1, 0);
                     self.vk.cmd_barrier();
-                    dispatches += 11 + (batch as u64) * 4;
+                    dispatches += 6;
                 }
-                LayerMlp::Moe { router_q8_b, fused_gate_up_b, fused_down_b } => {
+                LayerMlp::Moe {
+                    router_is_bf16,
+                    router_b,
+                    fused_gate_up_b,
+                    fused_down_b,
+                    shared_experts,
+                } => {
                     let m_inter = cfg.moe_intermediate_size;
                     let top_k = cfg.num_experts_per_tok;
                     let rt_set = self.set_moe_router_topk.expect("moe router set");
                     for b in 0..batch {
-                        self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, router_q8_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                        if *router_is_bf16 {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, router_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(4), 1);
+                        } else {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, router_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                        }
                         self.vk.cmd_barrier();
                         self.vk.cmd_dispatch_pc4(&self.pipe_moe_topk_router, rt_set, [cfg.num_experts, top_k, u32::from(cfg.norm_topk_prob), 0], 1, 1, 1);
                         self.vk.cmd_barrier();
@@ -1735,7 +2424,19 @@ impl NobleQwen3Engine {
                         self.vk.cmd_dispatch_pc4(&self.pipe_moe_fused_down, fused_down_b[b], [cfg.hidden_size, m_inter, top_k, 1], 1, cfg.hidden_size.div_ceil(8), 1);
                         self.vk.cmd_barrier();
                     }
-                    dispatches += 7 + (batch as u64) * 8;
+                    dispatches += 2 + (batch as u64) * 4;
+
+                    if let Some(sh) = shared_experts {
+                        self.dispatch_q4_batch(sh.gate_proj, cfg.shared_intermediate_size, cfg.hidden_size, batch, 0, 0);
+                        self.dispatch_q4_batch(sh.up_proj, cfg.shared_intermediate_size, cfg.hidden_size, batch, 0, 0);
+                        self.vk.cmd_barrier();
+                        let sw_n = cfg.shared_intermediate_size * b_u32;
+                        self.vk.cmd_dispatch_pc4(&self.pipe_swiglu, self.set_swiglu_16, [sw_n, 0, 0, 0], sw_n.div_ceil(256), 1, 1);
+                        self.vk.cmd_barrier();
+                        self.dispatch_q4_batch(sh.down_proj, cfg.hidden_size, cfg.shared_intermediate_size, batch, 1, 0);
+                        self.vk.cmd_barrier();
+                        dispatches += 4;
+                    }
                 }
             }
         }
@@ -1743,7 +2444,7 @@ impl NobleQwen3Engine {
         if compute_logits {
             self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, self.set_final_norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
             self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(gemm_pipe, self.set_lm_head_16, [cfg.vocab_size, cfg.hidden_size, fb_ow, 0], 1, cfg.vocab_size.div_ceil(4), grid_z);
+            self.dispatch_q4_batch(self.set_lm_head_16, cfg.vocab_size, cfg.hidden_size, batch, 0, 0);
             self.vk.cmd_barrier();
             for b in 0..batch {
                 self.vk.cmd_dispatch_pc4(&self.pipe_argmax_vec4, self.set_argmax_b[b], [cfg.vocab_size, 0, 0, 0], 1, 1, 1);
@@ -1953,8 +2654,11 @@ impl NobleQwen3Engine {
         Ok(json!({
             "schema": "noble-continuous-batch-bench/v1",
             "model_type": self.config.model_type,
+            "is_mla": self.config.is_mla,
             "is_moe": self.config.is_moe,
             "moe_expert_bits": self.config.moe_expert_bits,
+            "coopmat_enabled": self.config.coopmat_enabled,
+            "coopmat_active_b16": self.coopmat_batch_active(16),
             "kv_quant": "q4",
             "prompt_tokens": prompt_ids.len(),
             "results": results
@@ -2358,24 +3062,53 @@ impl NobleQwen3Engine {
                 self.vk.cmd_barrier();
             }
         })?;
-        bench("Q+K+V proj", &|| {
+        bench("Q+K+V / MLA proj", &|| {
             for l in &self.layers {
-                self.dispatch_q4_gemv(l.q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
-                self.dispatch_q4_gemv(l.k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
-                self.dispatch_q4_gemv(l.v_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                match &l.attn {
+                    LayerAttn::Gqa { q_proj, k_proj, v_proj, .. } => {
+                        self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
+                        self.dispatch_q4_gemv(*k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                        self.dispatch_q4_gemv(*v_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                    }
+                    LayerAttn::Mla { q_proj, kv_a_proj, kv_b_proj, .. } => {
+                        let kva_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+                        let kvb_dim = cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+                        self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
+                        self.dispatch_q4_gemv(*kv_a_proj, kva_dim, cfg.hidden_size, 0, 0);
+                        self.dispatch_q4_gemv(*kv_b_proj, kvb_dim, cfg.kv_lora_rank, 0, 0);
+                    }
+                }
                 self.vk.cmd_barrier();
             }
         })?;
-        bench("Q+K RoPE", &|| {
+        bench("RoPE", &|| {
             for l in &self.layers {
-                self.vk.cmd_dispatch_pc4(rope_pipe, l.q_rope[0], [32, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
-                self.vk.cmd_dispatch_pc4(rope_pipe, l.k_rope[0], [32, eps_bits, nlt_bits, 0], cfg.num_key_value_heads, 1, 1);
+                match &l.attn {
+                    LayerAttn::Gqa { q_rope, k_rope, .. } => {
+                        self.vk.cmd_dispatch_pc4(rope_pipe, q_rope[0], [32, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
+                        self.vk.cmd_dispatch_pc4(rope_pipe, k_rope[0], [32, eps_bits, nlt_bits, 0], cfg.num_key_value_heads, 1, 1);
+                    }
+                    LayerAttn::Mla { rope_kv_pack, .. } => {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_mla_qk_rope_pack, rope_kv_pack[0], [32, cfg.num_attention_heads, 0, cfg.kv_lora_rank], cfg.num_attention_heads, 1, 1);
+                    }
+                }
                 self.vk.cmd_barrier();
             }
         })?;
-        bench("GQA Flash8 (seq=180)", &|| {
+        bench("Attn Flash8 (seq=180)", &|| {
             for l in &self.layers {
-                self.vk.cmd_dispatch_pc4(gqa_pipe, l.gqa_attn[0], [180, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                match &l.attn {
+                    LayerAttn::Gqa { gqa_attn, .. } => {
+                        self.vk.cmd_dispatch_pc4(gqa_pipe, gqa_attn[0], [180, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                    }
+                    LayerAttn::Mla { mla_attn_q4_batch, mla_attn_fp32, .. } => {
+                        if let Some(s) = mla_attn_q4_batch {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_mla_attn_q4_batch, *s, [cfg.num_attention_heads, 180, 0, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                        } else if let Some(s) = mla_attn_fp32 {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_mla_attn_fp32, *s, [180, cfg.num_attention_heads, 0, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                        }
+                    }
+                }
                 self.vk.cmd_barrier();
             }
         })?;

@@ -116,7 +116,14 @@ impl BpeTokenizer {
 
     pub fn stop_token_ids(&self, config_eos: &[u32]) -> Vec<u32> {
         let mut stops: Vec<u32> = config_eos.to_vec();
-        for name in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"] {
+        for name in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<|end_of_text|>",
+            "<｜end▁of▁sentence｜>",
+            "<|EOT|>",
+        ] {
             if let Some(&id) = self.vocab.get(name)
                 && !stops.contains(&id)
             {
@@ -131,6 +138,36 @@ impl BpeTokenizer {
     }
 
     pub fn format_chat(&self, messages: &[(String, String)], disable_thinking: bool) -> String {
+        if self.vocab.contains_key("<｜begin▁of▁sentence｜>")
+            && !self.vocab.contains_key("<|im_start|>")
+        {
+            // DeepSeek-V2 / DeepSeek-Coder-V2 chat template
+            let mut out = String::from("<｜begin▁of▁sentence｜>");
+            for (role, content) in messages {
+                match role.as_str() {
+                    "system" => {
+                        out.push_str(content);
+                        out.push_str("\n\n");
+                    }
+                    "user" => {
+                        out.push_str("User: ");
+                        out.push_str(content);
+                        out.push_str("\n\n");
+                    }
+                    "assistant" => {
+                        out.push_str("Assistant: ");
+                        out.push_str(content);
+                        out.push_str("<｜end▁of▁sentence｜>");
+                    }
+                    _ => {
+                        out.push_str(content);
+                        out.push_str("\n\n");
+                    }
+                }
+            }
+            out.push_str("Assistant:");
+            return out;
+        }
         if self.vocab.contains_key("<|start_header_id|>") && !self.vocab.contains_key("<|im_start|>") {
             // Llama-3 chat template
             let mut out = String::from("<|begin_of_text|>");
