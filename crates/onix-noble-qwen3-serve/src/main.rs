@@ -104,12 +104,12 @@ fn run_batch_scheduler_loop(state: Arc<AppState>) {
             while q.is_empty() {
                 q = state.scheduler.cv.wait(q).expect("scheduler cv wait");
             }
-            if supports_batch && q.len() == 1 && state.scheduler.coalesce_ms > 0 {
+            if supports_batch && q.len() < MAX_CONT_BATCH && state.scheduler.coalesce_ms > 0 {
                 let deadline = Duration::from_millis(state.scheduler.coalesce_ms);
                 let (guard, _) = state
                     .scheduler
                     .cv
-                    .wait_timeout_while(q, deadline, |qq| qq.len() == 1)
+                    .wait_timeout_while(q, deadline, |qq| qq.len() < MAX_CONT_BATCH)
                     .expect("scheduler cv wait_timeout");
                 q = guard;
             }
@@ -1631,14 +1631,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             // Q4-KV GQA, stream it through Sink+Landmark+Ring with true GPU softmax attention scoring
             // instead of failing with `prompt > max_seq`!
             if !stream_mode {
-                let eng = state.engine.lock().expect("engine lock");
-                let needs_evict = eng.config.kv_quant_q4
-                    && !eng.config.is_mla
-                    && !eng.config.is_moe
-                    && eng.config.has_qk_norm
-                    && (prompt_len >= eng.max_seq
-                        || kv_evict_budget.is_some_and(|b| prompt_len >= b.clamp(256, eng.max_seq)));
+                let needs_evict = state.model_config.kv_quant_q4
+                    && !state.model_config.is_mla
+                    && !state.model_config.is_moe
+                    && state.model_config.has_qk_norm
+                    && (prompt_len >= state.max_seq
+                        || kv_evict_budget
+                            .is_some_and(|b| prompt_len >= b.clamp(256, state.max_seq)));
                 if needs_evict {
+                    let eng = state.engine.lock().expect("engine lock");
                     let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
                     match eng.prefill_oversized_prompt_attn_evict(
                         &prompt_ids,
