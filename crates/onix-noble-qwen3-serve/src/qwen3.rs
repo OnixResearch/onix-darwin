@@ -1294,6 +1294,63 @@ pub struct SpecDecodeStats {
     pub decode_tok_s: f64,
 }
 
+/// Wave 28: Native 1-Layer EAGLE-3 (`Eagle3LlamaForCausalLM`) Draft Head sharing the target
+/// `NobleQwen3Engine`'s `VulkanContext`, `embed_tokens`, and Lean-4.35-admitted Noble Store shaders.
+struct Eagle3Head {
+    _weights_bufs: Vec<GpuBuffer>,
+    act_buf: GpuBuffer,
+    _pool: crate::vulkan::VkDescriptorPool,
+    aux_layers: [usize; 3],
+    aux_cap_off: u64,
+    out_tok_off: usize,
+    hidden_size: u32,
+    intermediate_size: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    num_attention_heads: u32,
+    num_key_value_heads: u32,
+    gqa_ratio_shift: u32,
+    head_dim: u32,
+    draft_vocab_size: u32,
+    rms_norm_eps: f32,
+    rope_theta: f64,
+    d2t: Vec<i64>,
+    set_embed: VkDescriptorSet,
+    set_fc: Vec<VkDescriptorSet>,
+    set_input_ln: VkDescriptorSet,
+    set_hidden_ln: VkDescriptorSet,
+    set_q_proj: VkDescriptorSet,
+    set_k_proj: VkDescriptorSet,
+    set_v_proj: VkDescriptorSet,
+    set_q_rope: VkDescriptorSet,
+    set_k_rope: VkDescriptorSet,
+    set_gqa_attn: VkDescriptorSet,
+    set_o_proj: VkDescriptorSet,
+    set_post_ln: VkDescriptorSet,
+    set_gate_proj: VkDescriptorSet,
+    set_up_proj: VkDescriptorSet,
+    set_swiglu: VkDescriptorSet,
+    set_down_proj: VkDescriptorSet,
+    set_final_norm: VkDescriptorSet,
+    set_lm_head: VkDescriptorSet,
+    set_argmax: VkDescriptorSet,
+}
+
+impl Eagle3Head {
+    #[inline]
+    fn aux_slot_for_layer(&self, layer_idx: usize) -> Option<usize> {
+        if layer_idx == self.aux_layers[0] {
+            Some(0)
+        } else if layer_idx == self.aux_layers[1] {
+            Some(1)
+        } else if layer_idx == self.aux_layers[2] {
+            Some(2)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct NobleQwen3Engine {
     pub vk: VulkanContext,
     pub config: ModelConfig,
@@ -1423,6 +1480,8 @@ pub struct NobleQwen3Engine {
     layers: Vec<LayerSets>,
     nemotron_layers: Vec<NemotronLayerSets>,
     rwkv7_layers: Vec<Rwkv7LayerSets>,
+    embed_q4_info: [VkDescriptorBufferInfo; 3],
+    eagle3: Option<Eagle3Head>,
     pub total_tokens: AtomicU64,
     pub total_noble_dispatches: AtomicU64,
 }
@@ -2336,6 +2395,11 @@ impl NobleQwen3Engine {
             )
         };
 
+        let embed_q4_info = [
+            w_info(&format!("{embed_prefix}.weight"))?,
+            w_info(&format!("{embed_prefix}.scales"))?,
+            w_info(&format!("{embed_prefix}.biases"))?,
+        ];
         let mut set_embed = Vec::with_capacity(MAX_CONT_BATCH);
         let mut set_final_norm_vec = Vec::with_capacity(PREFILL_BATCH);
         let final_norm_w = w_info(final_norm_w_name)?;
@@ -2344,9 +2408,9 @@ impl NobleQwen3Engine {
                 pool,
                 pipe_embed_q4.set_layout,
                 &[
-                    w_info(&format!("{embed_prefix}.weight"))?,
-                    w_info(&format!("{embed_prefix}.scales"))?,
-                    w_info(&format!("{embed_prefix}.biases"))?,
+                    embed_q4_info[0],
+                    embed_q4_info[1],
+                    embed_q4_info[2],
                     bx_t[t],
                 ],
             )?);
@@ -3421,6 +3485,8 @@ impl NobleQwen3Engine {
             layers,
             nemotron_layers,
             rwkv7_layers,
+            embed_q4_info,
+            eagle3: None,
             total_tokens: AtomicU64::new(0),
             total_noble_dispatches: AtomicU64::new(0),
         })
@@ -3729,8 +3795,8 @@ impl NobleQwen3Engine {
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(2)
         {
-            // Wave 28: sA-Only (2.25 KiB vec4<f16> X cache, ZERO sB/sC) + Direct-Register v4half
-            // `arch 48` (LocalSize=(32,4,1) -> 32 rows/WG, 4 lanes/row -> 32x lower X L2 traffic!).
+            // Wave 28 v3: sA-Only (4.5 KiB vec4<f16> X cache, ZERO sB/sC) + Direct-Register v4half
+            // `arch 48` (LocalSize=(32,8,1) -> 32 rows/WG, 8 lanes/row = 128 B full cache line!).
             self.vk.cmd_dispatch_pc4(
                 &self.pipe_q4_gemm_batch16,
                 set,
@@ -4302,7 +4368,7 @@ impl NobleQwen3Engine {
         self.vk.cmd_barrier();
         dispatches += 1;
 
-        for layer in &self.layers {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             self.vk.cmd_dispatch_pc4(rms_pipe, layer.input_norm[0], [cfg.hidden_size, eps_bits, 0, 0], 1, 1, 1);
             self.vk.cmd_barrier();
 
@@ -4636,6 +4702,14 @@ impl NobleQwen3Engine {
                     self.vk.cmd_barrier();
                     dispatches += 6;
                 }
+            }
+            if let Some(ref e3) = self.eagle3
+                && let Some(slot) = e3.aux_slot_for_layer(layer_idx)
+            {
+                let h_bytes = u64::from(cfg.hidden_size) * 4;
+                let dst_off = e3.aux_cap_off + (slot as u64) * h_bytes;
+                self.vk.cmd_copy_buffer(&self.act_buf, &e3.act_buf, 0, dst_off, h_bytes);
+                self.vk.cmd_barrier();
             }
         }
 
@@ -5946,7 +6020,7 @@ impl NobleQwen3Engine {
         self.vk.cmd_barrier();
         dispatches += 1;
 
-        for layer in &self.layers {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, layer.input_norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
             self.vk.cmd_barrier();
 
@@ -6266,6 +6340,17 @@ impl NobleQwen3Engine {
                     }
                 }
             }
+            if let Some(ref e3) = self.eagle3
+                && let Some(slot) = e3.aux_slot_for_layer(layer_idx)
+            {
+                let h_bytes = u64::from(cfg.hidden_size) * 4;
+                for b in 0..batch {
+                    let src_off = (b as u64) * h_bytes;
+                    let dst_off = e3.aux_cap_off + (b as u64) * 3 * h_bytes + (slot as u64) * h_bytes;
+                    self.vk.cmd_copy_buffer(&self.act_buf, &e3.act_buf, src_off, dst_off, h_bytes);
+                }
+                self.vk.cmd_barrier();
+            }
         }
 
         if compute_logits {
@@ -6485,6 +6570,748 @@ impl NobleQwen3Engine {
             mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
             prefill_ms: (prefill_ms * 10.0).round() / 10.0,
             prefix_cache_hit_tokens: hit_tokens,
+            decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
+        })
+    }
+
+    pub fn is_eagle3_config_bytes(config_bytes: &[u8]) -> bool {
+        let Ok(v) = serde_json::from_slice::<Value>(config_bytes) else {
+            return false;
+        };
+        let arch_match = v["architectures"].as_array().is_some_and(|arr| {
+            arr.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    Some("Eagle3LlamaForCausalLM" | "LlamaForCausalLMEagle3")
+                )
+            })
+        });
+        let single_layer_draft_vocab = v["num_hidden_layers"].as_u64() == Some(1)
+            && v["draft_vocab_size"].as_u64().is_some();
+        arch_match || single_layer_draft_vocab
+    }
+
+    pub fn has_eagle3(&self) -> bool {
+        self.eagle3.is_some()
+    }
+
+    /// Wave 28 Phase 2: Attach a hostile-store-verified 1-layer EAGLE-3 (`Eagle3LlamaForCausalLM`)
+    /// draft head directly onto this target engine's `VulkanContext`, `embed_tokens`, and admitted
+    /// Noble Store pipelines (zero duplicate embedding weights, zero inter-context sync!).
+    pub fn attach_eagle3_from_verified_model(
+        &mut self,
+        verified: &crate::noble_store::VerifiedNobleModelSource,
+    ) -> Result<(), String> {
+        let v: Value = serde_json::from_slice(&verified.config_bytes)
+            .map_err(|e| format!("parse eagle3 config.json: {e}"))?;
+        let hidden_size = v["hidden_size"]
+            .as_u64()
+            .ok_or("eagle3 missing hidden_size")? as u32;
+        if hidden_size != self.config.hidden_size {
+            return Err(format!(
+                "eagle3 hidden_size {hidden_size} != target hidden_size {}",
+                self.config.hidden_size
+            ));
+        }
+        let num_layers = v["num_hidden_layers"].as_u64().unwrap_or(1);
+        if num_layers != 1 {
+            return Err(format!("eagle3 expected num_hidden_layers=1, got {num_layers}"));
+        }
+        let intermediate_size = v["intermediate_size"]
+            .as_u64()
+            .ok_or("eagle3 missing intermediate_size")? as u32;
+        let num_attention_heads = v["num_attention_heads"]
+            .as_u64()
+            .ok_or("eagle3 missing num_attention_heads")? as u32;
+        let num_key_value_heads = v["num_key_value_heads"]
+            .as_u64()
+            .ok_or("eagle3 missing num_key_value_heads")? as u32;
+        let head_dim = v["head_dim"]
+            .as_u64()
+            .unwrap_or(u64::from(hidden_size / num_attention_heads)) as u32;
+        if head_dim != 128 {
+            return Err(format!("eagle3 requires head_dim=128, got {head_dim}"));
+        }
+        let draft_vocab_size = v["draft_vocab_size"]
+            .as_u64()
+            .or_else(|| v["vocab_size"].as_u64())
+            .ok_or("eagle3 missing draft_vocab_size")? as u32;
+        let rms_norm_eps = v["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
+        let rope_theta = v["rope_theta"].as_f64().unwrap_or(1_000_000.0);
+        let q_dim = num_attention_heads * head_dim;
+        let kv_dim = num_key_value_heads * head_dim;
+        let gqa_ratio = num_attention_heads / num_key_value_heads;
+        let gqa_ratio_shift = gqa_ratio.trailing_zeros();
+
+        let loaded = load_safetensors_shards_gpu(&self.vk, &verified.shard_paths, false)?;
+        let w_info = |name: &str| -> Result<VkDescriptorBufferInfo, String> {
+            let sl = loaded
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("eagle3 missing tensor `{name}`"))?;
+            Ok(VkDescriptorBufferInfo {
+                buffer: loaded.bufs[sl.buf_idx].buffer,
+                offset: sl.offset,
+                range: sl.size,
+            })
+        };
+
+        // Read `d2t` (I64 delta offset table: target_id = draft_id + d2t[draft_id]) to host.
+        let d2t_sl = loaded
+            .tensors
+            .get("d2t")
+            .ok_or("eagle3 missing `d2t` tensor")?;
+        let d2t_bytes_len = (draft_vocab_size as usize) * 8;
+        if (d2t_sl.size as usize) < d2t_bytes_len {
+            return Err(format!(
+                "eagle3 `d2t` size {} < expected {d2t_bytes_len}",
+                d2t_sl.size
+            ));
+        }
+        let mut d2t_raw = vec![0u8; d2t_bytes_len];
+        self.vk
+            .read_buf_bytes(&loaded.bufs[d2t_sl.buf_idx], d2t_sl.offset as usize, &mut d2t_raw);
+        let mut d2t = Vec::with_capacity(draft_vocab_size as usize);
+        for chunk in d2t_raw.chunks_exact(8) {
+            d2t.push(i64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+
+        // Allocate single unified activation + 1-layer FP32 KV cache buffer.
+        let mut act_cur = 0u64;
+        let mut suballoc = |bytes: u64| -> u64 {
+            let off = align_up(act_cur);
+            act_cur = off + bytes.max(ALIGN);
+            off
+        };
+        let h_bytes = u64::from(hidden_size) * 4;
+        let aux_slot_bytes = 3 * h_bytes;
+        let aux_cap_off = suballoc((MAX_CONT_BATCH as u64) * aux_slot_bytes);
+        let off_emb = suballoc(h_bytes);
+        let off_h_cur = suballoc(h_bytes);
+        let off_cat = suballoc(2 * h_bytes);
+        let off_q = suballoc(u64::from(q_dim) * 4);
+        let off_k_tmp = suballoc(u64::from(kv_dim) * 4);
+        let off_attn_out = suballoc(u64::from(q_dim) * 4);
+        let off_norm2 = suballoc(h_bytes);
+        let off_gate = suballoc(u64::from(intermediate_size) * 4);
+        let off_up = suballoc(u64::from(intermediate_size) * 4);
+        let off_mlp = suballoc(u64::from(intermediate_size) * 4);
+        let off_final_norm = suballoc(h_bytes);
+        let off_logits = suballoc(u64::from(draft_vocab_size) * 4);
+        let off_out_tok = suballoc(64);
+        let kv_cache_bytes = (self.max_seq as u64) * u64::from(kv_dim) * 4;
+        let off_k_cache = suballoc(kv_cache_bytes);
+        let off_v_cache = suballoc(kv_cache_bytes);
+
+        let act_buf = self.vk.alloc_buffer(act_cur)?;
+        let a_info = |offset: u64, range: u64| VkDescriptorBufferInfo {
+            buffer: act_buf.buffer,
+            offset,
+            range,
+        };
+
+        let pool = self.vk.create_descriptor_pool(128, 512)?;
+        let set_embed = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_embed_q4.set_layout,
+            &[
+                self.embed_q4_info[0],
+                self.embed_q4_info[1],
+                self.embed_q4_info[2],
+                a_info(off_emb, h_bytes),
+            ],
+        )?;
+        let fc_w = w_info("fc.weight")?;
+        let mut set_fc = Vec::with_capacity(MAX_CONT_BATCH);
+        for slot in 0..MAX_CONT_BATCH {
+            set_fc.push(self.vk.alloc_and_write_set(
+                pool,
+                self.pipe_bf16_gemv.set_layout,
+                &[
+                    a_info(aux_cap_off + (slot as u64) * aux_slot_bytes, aux_slot_bytes),
+                    fc_w,
+                    a_info(off_h_cur, h_bytes),
+                ],
+            )?);
+        }
+        let rms_layout = self.rmsnorm_pipe().set_layout;
+        let set_input_ln = self.vk.alloc_and_write_set(
+            pool,
+            rms_layout,
+            &[
+                a_info(off_emb, h_bytes),
+                w_info("midlayer.input_layernorm.weight")?,
+                a_info(off_cat, h_bytes),
+            ],
+        )?;
+        let set_hidden_ln = self.vk.alloc_and_write_set(
+            pool,
+            rms_layout,
+            &[
+                a_info(off_h_cur, h_bytes),
+                w_info("midlayer.hidden_norm.weight")?,
+                a_info(off_cat + h_bytes, h_bytes),
+            ],
+        )?;
+        let set_q_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_cat, 2 * h_bytes),
+                w_info("midlayer.self_attn.q_proj.weight")?,
+                a_info(off_q, u64::from(q_dim) * 4),
+            ],
+        )?;
+        let set_k_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_cat, 2 * h_bytes),
+                w_info("midlayer.self_attn.k_proj.weight")?,
+                a_info(off_k_tmp, u64::from(kv_dim) * 4),
+            ],
+        )?;
+        let set_v_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_cat, 2 * h_bytes),
+                w_info("midlayer.self_attn.v_proj.weight")?,
+                a_info(off_v_cache, kv_cache_bytes),
+            ],
+        )?;
+        let dummy_w = w_info("norm.weight")?;
+        let set_q_rope = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_rope_nonorm.set_layout,
+            &[
+                a_info(off_q, u64::from(q_dim) * 4),
+                dummy_w,
+                a_info(off_q, u64::from(q_dim) * 4),
+            ],
+        )?;
+        let set_k_rope = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_rope_nonorm.set_layout,
+            &[
+                a_info(off_k_tmp, u64::from(kv_dim) * 4),
+                dummy_w,
+                a_info(off_k_cache, kv_cache_bytes),
+            ],
+        )?;
+        let set_gqa_attn = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_gqa_flash8_d128.set_layout,
+            &[
+                a_info(off_q, u64::from(q_dim) * 4),
+                a_info(off_k_cache, kv_cache_bytes),
+                a_info(off_v_cache, kv_cache_bytes),
+                a_info(off_attn_out, u64::from(q_dim) * 4),
+            ],
+        )?;
+        let set_o_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_attn_out, u64::from(q_dim) * 4),
+                w_info("midlayer.self_attn.o_proj.weight")?,
+                a_info(off_h_cur, h_bytes),
+            ],
+        )?;
+        let set_post_ln = self.vk.alloc_and_write_set(
+            pool,
+            rms_layout,
+            &[
+                a_info(off_h_cur, h_bytes),
+                w_info("midlayer.post_attention_layernorm.weight")?,
+                a_info(off_norm2, h_bytes),
+            ],
+        )?;
+        let set_gate_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_norm2, h_bytes),
+                w_info("midlayer.mlp.gate_proj.weight")?,
+                a_info(off_gate, u64::from(intermediate_size) * 4),
+            ],
+        )?;
+        let set_up_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_norm2, h_bytes),
+                w_info("midlayer.mlp.up_proj.weight")?,
+                a_info(off_up, u64::from(intermediate_size) * 4),
+            ],
+        )?;
+        let set_swiglu = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_swiglu.set_layout,
+            &[
+                a_info(off_gate, u64::from(intermediate_size) * 4),
+                a_info(off_up, u64::from(intermediate_size) * 4),
+                a_info(off_mlp, u64::from(intermediate_size) * 4),
+            ],
+        )?;
+        let set_down_proj = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_mlp, u64::from(intermediate_size) * 4),
+                w_info("midlayer.mlp.down_proj.weight")?,
+                a_info(off_h_cur, h_bytes),
+            ],
+        )?;
+        let set_final_norm = self.vk.alloc_and_write_set(
+            pool,
+            rms_layout,
+            &[
+                a_info(off_h_cur, h_bytes),
+                w_info("norm.weight")?,
+                a_info(off_final_norm, h_bytes),
+            ],
+        )?;
+        let set_lm_head = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_bf16_gemv.set_layout,
+            &[
+                a_info(off_final_norm, h_bytes),
+                w_info("lm_head.weight")?,
+                a_info(off_logits, u64::from(draft_vocab_size) * 4),
+            ],
+        )?;
+        let set_argmax = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_argmax_vec4.set_layout,
+            &[
+                a_info(off_logits, u64::from(draft_vocab_size) * 4),
+                a_info(off_out_tok, 64),
+            ],
+        )?;
+
+        let nl = self.config.num_hidden_layers;
+        // Exact SGLang/vLLM/SpecForge EAGLE-3 aux hidden taps: pre-layer (2, nl/2, nl-3)
+        // == 0-indexed post-layer [1, nl/2 - 1, nl - 4] (verified against SpecForge acc_length).
+        let aux_layers = [
+            1usize.min(nl.saturating_sub(1)),
+            (nl / 2).saturating_sub(1),
+            nl.saturating_sub(4),
+        ];
+
+        eprintln!(
+            "[onix-noble-qwen3-serve] EAGLE-3 1-layer head attached: aux_layers={aux_layers:?} H={hidden_size} I={intermediate_size} Q/KV={num_attention_heads}/{num_key_value_heads} d={head_dim} draft_vocab={draft_vocab_size} weights={:.1}MB act_kv={:.1}MB",
+            (loaded.total_bytes as f64) / 1e6,
+            (act_cur as f64) / 1e6,
+        );
+
+        self.eagle3 = Some(Eagle3Head {
+            _weights_bufs: loaded.bufs,
+            act_buf,
+            _pool: pool,
+            aux_layers,
+            aux_cap_off,
+            out_tok_off: off_out_tok as usize,
+            hidden_size,
+            intermediate_size,
+            q_dim,
+            kv_dim,
+            num_attention_heads,
+            num_key_value_heads,
+            gqa_ratio_shift,
+            head_dim,
+            draft_vocab_size,
+            rms_norm_eps,
+            rope_theta,
+            d2t,
+            set_embed,
+            set_fc,
+            set_input_ln,
+            set_hidden_ln,
+            set_q_proj,
+            set_k_proj,
+            set_v_proj,
+            set_q_rope,
+            set_k_rope,
+            set_gqa_attn,
+            set_o_proj,
+            set_post_ln,
+            set_gate_proj,
+            set_up_proj,
+            set_swiglu,
+            set_down_proj,
+            set_final_norm,
+            set_lm_head,
+            set_argmax,
+        });
+        Ok(())
+    }
+
+    /// Record one EAGLE-3 1-layer step into the active command buffer.
+    /// - When `fc_slot` is `Some(s)`, fuses the target's 3-layer `aux_cap[s]` into `h_cur` via `fc`.
+    ///   Otherwise reuses `h_cur` (`hidden_prenorm`) from the previous autoregressive EAGLE-3 step.
+    /// - When `full_step` is `false` (non-final prompt/accepted KV sync), runs ONLY `embed + fc +
+    ///   norms + k_proj + v_proj + k_rope` (~60 MB BF16 = ~0.12 ms/tok!).
+    /// - When `full_step` is `true`, runs full `midlayer + norm + 32k lm_head + argmax` (~0.7 ms!).
+    fn record_eagle3_step(
+        &self,
+        e3: &Eagle3Head,
+        tok: u32,
+        pos: u32,
+        fc_slot: Option<usize>,
+        full_step: bool,
+    ) -> u64 {
+        let rms_pipe = self.rmsnorm_pipe();
+        let eps_bits = e3.rms_norm_eps.to_bits();
+        let half_dim = f64::from(e3.head_dim) / 2.0;
+        let nlt_bits = (-(e3.rope_theta.ln() / half_dim) as f32).to_bits();
+        let attn_scale_bits = (1.0_f32 / (e3.head_dim as f32).sqrt()).to_bits();
+        let kv_pos_off = pos * e3.kv_dim;
+        let mut disp = 0u64;
+
+        // 1. Target embed_tokens(tok) -> emb_h, overlapped with optional fc(aux_cap[slot]) -> h_cur
+        self.vk.cmd_dispatch_pc4(
+            &self.pipe_embed_q4,
+            e3.set_embed,
+            [tok, e3.hidden_size, 0, 0],
+            (e3.hidden_size >> 3).div_ceil(32),
+            1,
+            1,
+        );
+        disp += 1;
+        if let Some(slot) = fc_slot {
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_bf16_gemv,
+                e3.set_fc[slot],
+                [e3.hidden_size, e3.hidden_size * 3, 0, 0],
+                1,
+                e3.hidden_size.div_ceil(4),
+                1,
+            );
+            disp += 1;
+        }
+        self.vk.cmd_barrier();
+
+        // 2. input_layernorm(emb_h) -> cat[0..H]  ||  hidden_norm(h_cur) -> cat[H..2H]
+        self.vk.cmd_dispatch_pc4(rms_pipe, e3.set_input_ln, [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
+        self.vk.cmd_dispatch_pc4(rms_pipe, e3.set_hidden_ln, [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
+        self.vk.cmd_barrier();
+        disp += 2;
+
+        // 3. K, V (and Q if full_step) from cat_5120
+        let cat_k = e3.hidden_size * 2;
+        if full_step {
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_q_proj, [e3.q_dim, cat_k, 0, 0], 1, e3.q_dim.div_ceil(4), 1);
+            disp += 1;
+        }
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_k_proj, [e3.kv_dim, cat_k, 0, 0], 1, e3.kv_dim.div_ceil(4), 1);
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_v_proj, [e3.kv_dim, cat_k, 0, kv_pos_off], 1, e3.kv_dim.div_ceil(4), 1);
+        self.vk.cmd_barrier();
+        disp += 2;
+
+        // 4. NeoX RoPE (no QK-norm): K -> k_cache[pos], and Q in-place if full_step
+        if full_step {
+            self.vk.cmd_dispatch_pc4(&self.pipe_rope_nonorm, e3.set_q_rope, [pos, 0, nlt_bits, 0], e3.num_attention_heads, 1, 1);
+            disp += 1;
+        }
+        self.vk.cmd_dispatch_pc4(&self.pipe_rope_nonorm, e3.set_k_rope, [pos, 0, nlt_bits, kv_pos_off], e3.num_key_value_heads, 1, 1);
+        self.vk.cmd_barrier();
+        disp += 1;
+
+        if !full_step {
+            return disp;
+        }
+
+        // 5. GQA Flash8 FP32 attention -> attn_out
+        self.vk.cmd_dispatch_pc4(
+            &self.pipe_gqa_flash8_d128,
+            e3.set_gqa_attn,
+            [pos + 1, e3.kv_dim, e3.gqa_ratio_shift, attn_scale_bits],
+            e3.num_attention_heads,
+            1,
+            1,
+        );
+        self.vk.cmd_barrier();
+
+        // 6. o_proj with residual add into h_cur (residual = pre-norm h_cur)
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_o_proj, [e3.hidden_size, e3.q_dim, 1, 0], 1, e3.hidden_size.div_ceil(4), 1);
+        self.vk.cmd_barrier();
+
+        // 7. post_attention_layernorm(h_cur) -> norm2
+        self.vk.cmd_dispatch_pc4(rms_pipe, e3.set_post_ln, [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
+        self.vk.cmd_barrier();
+
+        // 8. MLP gate + up -> swiglu -> down with residual add into h_cur (= hidden_prenorm for next draft step!)
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_gate_proj, [e3.intermediate_size, e3.hidden_size, 0, 0], 1, e3.intermediate_size.div_ceil(4), 1);
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_up_proj, [e3.intermediate_size, e3.hidden_size, 0, 0], 1, e3.intermediate_size.div_ceil(4), 1);
+        self.vk.cmd_barrier();
+        self.vk.cmd_dispatch_pc4(&self.pipe_swiglu, e3.set_swiglu, [e3.intermediate_size, 0, 0, 0], e3.intermediate_size.div_ceil(256), 1, 1);
+        self.vk.cmd_barrier();
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_down_proj, [e3.hidden_size, e3.intermediate_size, 1, 0], 1, e3.hidden_size.div_ceil(4), 1);
+        self.vk.cmd_barrier();
+
+        // 9. Final norm + 32k draft lm_head + argmax
+        self.vk.cmd_dispatch_pc4(rms_pipe, e3.set_final_norm, [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
+        self.vk.cmd_barrier();
+        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, e3.set_lm_head, [e3.draft_vocab_size, e3.hidden_size, 0, 0], 1, e3.draft_vocab_size.div_ceil(4), 1);
+        self.vk.cmd_barrier();
+        self.vk.cmd_dispatch_pc4(&self.pipe_argmax_vec4, e3.set_argmax, [e3.draft_vocab_size, 0, 0, 0], 1, 1, 1);
+        disp + 10
+    }
+
+    fn read_eagle3_target_token(&self, e3: &Eagle3Head) -> Result<u32, String> {
+        let mut raw = [0u8; 4];
+        self.vk.read_buf_bytes(&e3.act_buf, e3.out_tok_off, &mut raw);
+        let draft_id = u32::from_le_bytes(raw) as usize;
+        if draft_id >= e3.d2t.len() {
+            return Err(format!("eagle3 draft_id {draft_id} out of range {}", e3.d2t.len()));
+        }
+        let target_i64 = (draft_id as i64) + e3.d2t[draft_id];
+        if target_i64 < 0 || target_i64 >= i64::from(self.config.vocab_size) {
+            return Err(format!(
+                "eagle3 d2t mapped draft_id={draft_id} to invalid target_id={target_i64}"
+            ));
+        }
+        Ok(target_i64 as u32)
+    }
+
+    /// Wave 28 Phase 2: Native 1-layer EAGLE-3 speculative decoding (both non-streaming & live SSE!).
+    /// Exact greedy parity with B=1 target decode: drafts `K` tokens with 1-layer BF16 EAGLE-3
+    /// (~0.7 ms/tok, 0.12 ms/tok KV-only sync) and verifies all `K+1` tokens in 1 batched `arch 48`
+    /// v3 pass on the target model.
+    pub fn eagle3_speculative_generate_streaming(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<SpecDecodeStats, String> {
+        let e3 = self
+            .eagle3
+            .as_ref()
+            .ok_or("eagle3_speculative_generate called without attached EAGLE-3 head")?;
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if !self.config.kv_quant_q4 && !self.config.mla_latent_absorb {
+            return Err("eagle3 speculative decoding requires --kv-quant q4".into());
+        }
+
+        let t_pf = Instant::now();
+        let p_len = prompt_ids.len();
+        // Prefill prompt[0..p_len-1] with compute_logits=false (zero wasted lm_head FLOPs) and
+        // immediately sync EAGLE-3 KV cache from `aux_cap[0..chunk_len]` in ONE submit per chunk.
+        let mut chunk_start = 0usize;
+        while chunk_start + 1 < p_len {
+            let chunk_end = (chunk_start + self.max_batch_cap).min(p_len - 1);
+            let chunk_toks = &prompt_ids[chunk_start..chunk_end];
+            let positions: Vec<u32> = (chunk_start..chunk_end).map(|p| p as u32).collect();
+            let kv_bases = vec![0u32; chunk_toks.len()];
+            let _ = self.batch_decode_step(chunk_toks, &positions, &kv_bases, false)?;
+            self.vk.begin_cmd()?;
+            let mut e3_disp = 0u64;
+            for i in 0..chunk_toks.len() {
+                if i > 0 {
+                    self.vk.cmd_barrier();
+                }
+                let p = chunk_start + i;
+                e3_disp += self.record_eagle3_step(e3, prompt_ids[p + 1], p as u32, Some(i), false);
+            }
+            self.vk.end_and_submit()?;
+            self.total_noble_dispatches.fetch_add(e3_disp, Ordering::Relaxed);
+            chunk_start = chunk_end;
+        }
+        // Final prompt token p_len-1 as B=1 (exact parity + single lm_head) + EAGLE-3 full step -> first_draft!
+        let last_p = p_len - 1;
+        let first_tok = self.batch_decode_step(&[prompt_ids[last_p]], &[last_p as u32], &[0], true)?[0];
+        self.vk.begin_cmd()?;
+        let e3_last = self.record_eagle3_step(e3, first_tok, last_p as u32, Some(0), true);
+        self.vk.end_and_submit()?;
+        self.total_noble_dispatches.fetch_add(e3_last, Ordering::Relaxed);
+        let first_draft = self.read_eagle3_target_token(e3)?;
+        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+        let mut gen_count = 0usize;
+        if stop_ids.contains(&first_tok) {
+            return Ok(SpecDecodeStats {
+                total_tokens: 0,
+                target_verify_steps: 0,
+                mean_accepted_per_step: 0.0,
+                prefill_ms,
+                prefix_cache_hit_tokens: 0,
+                decode_tok_s: 0.0,
+            });
+        }
+        gen_count += 1;
+        if !on_token(first_tok) {
+            return Ok(SpecDecodeStats {
+                total_tokens: gen_count,
+                target_verify_steps: 0,
+                mean_accepted_per_step: 0.0,
+                prefill_ms,
+                prefix_cache_hit_tokens: 0,
+                decode_tok_s: 0.0,
+            });
+        }
+
+        let draft_k: usize = std::env::var("NOBLE_SPEC_DRAFT_K")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3usize)
+            .clamp(1, 7);
+
+        let mut cur_tok = first_tok;
+        let mut next_d0 = first_draft;
+        let mut pos = p_len;
+        let mut verify_steps = 0usize;
+        let mut accepted_sum = 0usize;
+
+        let t_dec = Instant::now();
+        while gen_count < max_tokens && pos < self.max_seq {
+            let rem = max_tokens - gen_count;
+            let k = draft_k
+                .min(rem.saturating_sub(1))
+                .min(self.max_seq.saturating_sub(pos + 1));
+            if k == 0 {
+                let nxt = self.batch_decode_step(&[cur_tok], &[pos as u32], &[0], true)?[0];
+                if stop_ids.contains(&nxt) {
+                    break;
+                }
+                gen_count += 1;
+                let _ = on_token(nxt);
+                break;
+            }
+
+            // 1. Collect K draft tokens: d_0 is ALREADY computed from the last sync step;
+            //    run K-1 autoregressive 1-layer EAGLE-3 steps using `h_cur` directly!
+            let mut drafts = Vec::with_capacity(k);
+            drafts.push(next_d0);
+            for step in 1..k {
+                let prev_d = drafts[step - 1];
+                self.vk.begin_cmd()?;
+                let d_disp = self.record_eagle3_step(
+                    e3,
+                    prev_d,
+                    (pos + step - 1) as u32,
+                    None,
+                    true,
+                );
+                self.vk.end_and_submit()?;
+                self.total_noble_dispatches.fetch_add(d_disp, Ordering::Relaxed);
+                drafts.push(self.read_eagle3_target_token(e3)?);
+            }
+
+            // 2. Verify [cur_tok, d_0, ..., d_{k-1}] in ONE target `arch 48` v3 batch pass!
+            //    Also captures `aux_cap[0..=k]` on GPU for the next EAGLE-3 sync!
+            let mut cand_toks = Vec::with_capacity(k + 1);
+            let mut cand_pos = Vec::with_capacity(k + 1);
+            let kv_bases = vec![0u32; k + 1];
+            cand_toks.push(cur_tok);
+            cand_pos.push(pos as u32);
+            for (idx, &d) in drafts.iter().enumerate() {
+                cand_toks.push(d);
+                cand_pos.push((pos + idx + 1) as u32);
+            }
+            let t_pred = self.batch_decode_step(&cand_toks, &cand_pos, &kv_bases, true)?;
+            verify_steps += 1;
+
+            let mut matched = 0usize;
+            let mut stopped = false;
+            let mut new_cur = cur_tok;
+            for i in 0..k {
+                let tok = t_pred[i];
+                if stop_ids.contains(&tok) {
+                    stopped = true;
+                    break;
+                }
+                gen_count += 1;
+                if !on_token(tok) {
+                    stopped = true;
+                    break;
+                }
+                accepted_sum += 1;
+                if gen_count >= max_tokens {
+                    stopped = true;
+                    break;
+                }
+                if tok == drafts[i] {
+                    matched += 1;
+                } else {
+                    new_cur = tok;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+            if matched == k {
+                let bonus = t_pred[k];
+                if stop_ids.contains(&bonus) {
+                    break;
+                }
+                gen_count += 1;
+                if !on_token(bonus) {
+                    break;
+                }
+                accepted_sum += 1;
+                if gen_count >= max_tokens {
+                    break;
+                }
+                new_cur = bonus;
+            }
+
+            // 3. Fused ONE-submit EAGLE-3 KV-only sync for `0..matched` + full step for `matched` -> `next_d0`!
+            let old_pos = pos;
+            pos += matched + 1;
+            cur_tok = new_cur;
+            if gen_count < max_tokens && pos < self.max_seq {
+                self.vk.begin_cmd()?;
+                let mut e3_disp = 0u64;
+                for i in 0..=matched {
+                    if i > 0 {
+                        self.vk.cmd_barrier();
+                    }
+                    let tok_in = if i < matched {
+                        cand_toks[i + 1]
+                    } else {
+                        cur_tok
+                    };
+                    let is_last = i == matched;
+                    e3_disp += self.record_eagle3_step(
+                        e3,
+                        tok_in,
+                        (old_pos + i) as u32,
+                        Some(i),
+                        is_last,
+                    );
+                }
+                self.vk.end_and_submit()?;
+                self.total_noble_dispatches.fetch_add(e3_disp, Ordering::Relaxed);
+                next_d0 = self.read_eagle3_target_token(e3)?;
+            }
+        }
+
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let dec_toks = gen_count.saturating_sub(1);
+        let decode_tok_s = if dec_s > 0.0 && dec_toks > 0 {
+            (dec_toks as f64) / dec_s
+        } else {
+            0.0
+        };
+        let mean_acc = if verify_steps > 0 {
+            (accepted_sum as f64) / (verify_steps as f64)
+        } else {
+            0.0
+        };
+
+        Ok(SpecDecodeStats {
+            total_tokens: dec_toks + 1,
+            target_verify_steps: verify_steps,
+            mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
+            prefill_ms: (prefill_ms * 10.0).round() / 10.0,
+            prefix_cache_hit_tokens: 0,
             decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
         })
     }
@@ -9164,5 +9991,22 @@ mod wave17_sampling_tests {
             distinct.len() >= 2,
             "temperature=0.9 over close logits should sample multiple tokens"
         );
+    }
+
+    #[test]
+    fn eagle3_config_detection_accepts_specforge_and_rejects_target_models() {
+        assert!(super::NobleQwen3Engine::is_eagle3_config_bytes(
+            br#"{"architectures":["LlamaForCausalLMEagle3"],"num_hidden_layers":1,"draft_vocab_size":32000}"#
+        ));
+        assert!(super::NobleQwen3Engine::is_eagle3_config_bytes(
+            br#"{"architectures":["Eagle3LlamaForCausalLM"],"num_hidden_layers":1,"draft_vocab_size":32000}"#
+        ));
+        assert!(super::NobleQwen3Engine::is_eagle3_config_bytes(
+            br#"{"architectures":["LlamaForCausalLM"],"num_hidden_layers":1,"draft_vocab_size":32000}"#
+        ));
+        assert!(!super::NobleQwen3Engine::is_eagle3_config_bytes(
+            br#"{"architectures":["Qwen3ForCausalLM"],"num_hidden_layers":36}"#
+        ));
+        assert!(!super::NobleQwen3Engine::is_eagle3_config_bytes(b"not-json"));
     }
 }

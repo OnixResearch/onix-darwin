@@ -42,6 +42,8 @@ const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x0000_0002;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x0000_0004;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x0000_0002;
@@ -53,6 +55,14 @@ const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
 const VK_ACCESS_MEMORY_WRITE_BIT: VkFlags = 0x0001_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkBufferCopy {
+    src_offset: VkDeviceSize,
+    dst_offset: VkDeviceSize,
+    size: VkDeviceSize,
+}
 
 #[repr(C)]
 struct VkApplicationInfo {
@@ -413,6 +423,7 @@ struct VkFns {
     cmd_bind_descriptor_sets: unsafe extern "C" fn(VkCommandBuffer, u32, VkPipelineLayout, u32, u32, *const VkDescriptorSet, u32, *const u32),
     cmd_push_constants: unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void),
     cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
+    cmd_copy_buffer: unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
     cmd_pipeline_barrier: unsafe extern "C" fn(VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, *const VkMemoryBarrier, u32, *const c_void, u32, *const c_void),
     create_fence: unsafe extern "C" fn(VkDevice, *const VkFenceCreateInfo, *const c_void, *mut VkFence) -> VkResult,
     reset_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkResult,
@@ -1148,6 +1159,7 @@ impl VulkanContext {
                 cmd_bind_descriptor_sets: load_sym(lib, b"vkCmdBindDescriptorSets\0")?,
                 cmd_push_constants: load_sym(lib, b"vkCmdPushConstants\0")?,
                 cmd_dispatch: load_sym(lib, b"vkCmdDispatch\0")?,
+                cmd_copy_buffer: load_sym(lib, b"vkCmdCopyBuffer\0")?,
                 cmd_pipeline_barrier: load_sym(lib, b"vkCmdPipelineBarrier\0")?,
                 create_fence: load_sym(lib, b"vkCreateFence\0")?,
                 reset_fences: load_sym(lib, b"vkResetFences\0")?,
@@ -1377,7 +1389,7 @@ impl VulkanContext {
                     p_next: ptr::null(),
                     flags: 0,
                     size,
-                    usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                     sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
                     queue_family_index_count: 0,
                     p_queue_family_indices: ptr::null(),
@@ -1841,6 +1853,41 @@ impl VulkanContext {
                 );
                 (vk.fns.cmd_dispatch)(vk.cmd_buf, gx, gy, gz);
             },
+        }
+    }
+
+    pub fn cmd_copy_buffer(
+        &self,
+        src: &GpuBuffer,
+        dst: &GpuBuffer,
+        src_offset: u64,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        match self.backend {
+            GpuBackend::Vulkan(ref vk) => {
+                let region = VkBufferCopy {
+                    src_offset,
+                    dst_offset,
+                    size,
+                };
+                unsafe {
+                    (vk.fns.cmd_copy_buffer)(vk.cmd_buf, src.buffer, dst.buffer, 1, &region);
+                }
+            }
+            GpuBackend::CudaPtx(_) => {
+                // SAFETY: Unified managed memory buffers allocated with at least `offset + size` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src.mapped.add(src_offset as usize),
+                        dst.mapped.add(dst_offset as usize),
+                        size as usize,
+                    );
+                }
+            }
         }
     }
 

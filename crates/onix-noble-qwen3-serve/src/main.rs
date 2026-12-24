@@ -92,6 +92,7 @@ struct AppState {
     scheduler: BatchScheduler,
     req_counter: AtomicU64,
     suffix_spec_enabled: bool,
+    inject_empty_think: bool,
     last_decode_tok_s: Mutex<f64>,
     last_spec_accepted: Mutex<f64>,
 }
@@ -154,6 +155,35 @@ fn run_batch_scheduler_loop(state: Arc<AppState>) {
 
         let req = batch.pop().expect("single request");
         let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
+
+        if req.use_spec
+            && req.sampling.is_greedy()
+            && eng.has_eagle3()
+        {
+            let tx = &req.tx;
+            match eng.eagle3_speculative_generate_streaming(
+                &req.prompt_ids,
+                req.max_tokens,
+                &state.stop_token_ids,
+                |tok| tx.send(BatchTokenEvent::Token(tok)).is_ok(),
+            ) {
+                Ok(stats) => {
+                    let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
+                    let _ = req.tx.send(BatchTokenEvent::Done {
+                        batch_size: 1,
+                        prefill_ms: stats.prefill_ms,
+                        prefix_cache_hit_tokens: stats.prefix_cache_hit_tokens,
+                        decode_tok_s: stats.decode_tok_s,
+                        spec_mean_accepted: stats.mean_accepted_per_step,
+                        dispatches: disp_used,
+                    });
+                }
+                Err(e) => {
+                    let _ = req.tx.send(BatchTokenEvent::Error(e));
+                }
+            }
+            continue;
+        }
 
         if req.use_spec
             && req.sampling.is_greedy()
@@ -1367,7 +1397,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"messages required"}"#);
                 return;
             }
-            let prompt_text = state.tokenizer.format_chat(&msgs, true);
+            let prompt_text = state.tokenizer.format_chat(&msgs, state.inject_empty_think);
             let prompt_ids = state.tokenizer.encode(&prompt_text);
             let prompt_len = prompt_ids.len();
             let req_id = format!("chatcmpl-noble-{}", unix_secs());
@@ -2127,17 +2157,22 @@ fn main() -> Result<(), String> {
             &verified_draft.status.manifest_blake3[..16],
             verified_draft.status.verify_ms,
         );
-        let d_eng = NobleQwen3Engine::load_from_verified_noble_model(
-            &verified_draft,
-            &admitted,
-            backend_kind,
-            max_seq,
-            false,
-            false,
-            None,
-        )?;
-        let d_cfg = d_eng.config.clone();
-        (Some(d_eng), Some(d_cfg), Some(verified_draft.status))
+        if NobleQwen3Engine::is_eagle3_config_bytes(&verified_draft.config_bytes) {
+            engine.attach_eagle3_from_verified_model(&verified_draft)?;
+            (None, None, Some(verified_draft.status))
+        } else {
+            let d_eng = NobleQwen3Engine::load_from_verified_noble_model(
+                &verified_draft,
+                &admitted,
+                backend_kind,
+                max_seq,
+                false,
+                false,
+                None,
+            )?;
+            let d_cfg = d_eng.config.clone();
+            (Some(d_eng), Some(d_cfg), Some(verified_draft.status))
+        }
     } else if let Some(ref ddir) = draft_model_dir {
         eprintln!("[onix-noble-qwen3-serve] Loading speculative draft model ({}) with FP32 KV...", ddir.display());
         let d_eng = NobleQwen3Engine::load(ddir, &admitted, backend_kind, max_seq, false, false, None)?;
@@ -2150,8 +2185,9 @@ fn main() -> Result<(), String> {
         suffix_spec_enabled = false;
     }
     eprintln!(
-        "[onix-noble-qwen3-serve] GPU READY: backend={backend_name} device=\"{device_name}\" max_seq={max_seq} kv_q4={kv_quant_q4} moe_q2={moe_expert_quant_q2} suffix_spec={suffix_spec_enabled} spec_draft={}",
-        draft_config.is_some()
+        "[onix-noble-qwen3-serve] GPU READY: backend={backend_name} device=\"{device_name}\" max_seq={max_seq} kv_q4={kv_quant_q4} moe_q2={moe_expert_quant_q2} suffix_spec={suffix_spec_enabled} spec_draft={} eagle3={}",
+        draft_config.is_some(),
+        engine.has_eagle3()
     );
 
     if bench_sub4bit {
@@ -2406,7 +2442,10 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
-    eprintln!("[onix-noble-qwen3-serve] Step 3/3: Listening on http://{bind} (model_id={model_id})");
+    let inject_empty_think = !(model_config.rope_theta >= 5_000_000.0
+        && !model_config.is_nemotron_h
+        && !model_config.is_rwkv7);
+    eprintln!("[onix-noble-qwen3-serve] Step 3/3: Listening on http://{bind} (model_id={model_id} empty_think={inject_empty_think})");
     let state = Arc::new(AppState {
         artifact_source,
         model_id,
@@ -2429,6 +2468,7 @@ fn main() -> Result<(), String> {
         scheduler: BatchScheduler::new(),
         req_counter: AtomicU64::new(1),
         suffix_spec_enabled,
+        inject_empty_think,
         last_decode_tok_s: Mutex::new(0.0),
         last_spec_accepted: Mutex::new(0.0),
     });
