@@ -216,6 +216,11 @@ impl RadixKvCache {
     fn load_from_disk(&mut self, key: &[u8; 32], expected_len: usize) -> Option<RadixKvEntry> {
         let dir = self.disk_dir.as_ref()?;
         let idx_path = self.key_index_path(key)?;
+        let idx_meta = std::fs::symlink_metadata(&idx_path).ok()?;
+        if idx_meta.file_type().is_symlink() {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
         let idx_raw = std::fs::read(&idx_path).ok()?;
         let idx_val: serde_json::Value = serde_json::from_slice(&idx_raw).ok()?;
         let root_name = idx_val["castore_root"].as_str()?;
@@ -226,6 +231,39 @@ impl RadixKvCache {
             return None;
         }
         let env_dir = dir.join("mantle/castore").join(root_hex);
+        if std::fs::symlink_metadata(&env_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
+        let mut ent_count = 0usize;
+        let mut saw_node = false;
+        let mut saw_content = false;
+        for ent in std::fs::read_dir(&env_dir).ok()? {
+            let ent = ent.ok()?;
+            if std::fs::symlink_metadata(ent.path())
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                self.castore_tamper_rejections += 1;
+                return None;
+            }
+            ent_count += 1;
+            match ent.file_name().to_str() {
+                Some("node.postcard") => saw_node = true,
+                Some("content") => saw_content = true,
+                _ => {
+                    self.castore_tamper_rejections += 1;
+                    return None;
+                }
+            }
+        }
+        if ent_count != 2 || !saw_node || !saw_content {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
         let node_bytes = std::fs::read(env_dir.join("node.postcard")).ok()?;
         if node_bytes.len() != KV_CASTORE_NODE_LEN
             || node_bytes[0..16] != KV_CASTORE_MAGIC
@@ -625,7 +663,30 @@ mod tests {
             assert_eq!(cache.castore_verified_hits, 1);
             assert_eq!(cache.castore_tamper_rejections, 0);
         }
-        // Negative control: 1-byte tamper of KV castore blob MUST fail closed (cache miss, rejection counted)
+        // Negative control 1: rogue extra file inside KV castore dir MUST fail closed
+        {
+            let castore_root = tmp.join("mantle/castore");
+            let mut rogue_path = None;
+            for ent in std::fs::read_dir(&castore_root).expect("read castore") {
+                let dir = ent.expect("ent").path();
+                if dir.is_dir() {
+                    let rp = dir.join("rogue.extra");
+                    std::fs::write(&rp, b"evil").expect("write rogue");
+                    rogue_path = Some(rp);
+                }
+            }
+            let rp = rogue_path.expect("rogue path");
+            let mut cache = RadixKvCache::new(4, Some(tmp.clone()));
+            let mut prompt_rogue = prompt1[..32].to_vec();
+            prompt_rogue.push(887);
+            assert!(
+                cache.find_longest_prefix(&prompt_rogue).is_none(),
+                "rogue extra file in KV castore dir MUST fail closed"
+            );
+            assert_eq!(cache.castore_tamper_rejections, 1);
+            std::fs::remove_file(&rp).expect("cleanup rogue");
+        }
+        // Negative control 2: 1-byte tamper of KV castore blob MUST fail closed (cache miss, rejection counted)
         {
             let castore_root = tmp.join("mantle/castore");
             let mut tampered = false;

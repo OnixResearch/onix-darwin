@@ -948,12 +948,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     });
                     write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
                 }
-                Err(e) => write_http(
-                    &mut stream,
-                    "404 Not Found",
-                    "application/json",
-                    &json!({"error": e}).to_string(),
-                ),
+                Err(e) => {
+                    let status = if e.starts_with("PAYLOAD_TOO_LARGE:") {
+                        "413 Payload Too Large"
+                    } else {
+                        "404 Not Found"
+                    };
+                    write_http(
+                        &mut stream,
+                        status,
+                        "application/json",
+                        &json!({"error": e, "fail_closed": true}).to_string(),
+                    );
+                }
             }
         }
         ("POST", "/v1/noble/store/sync-from") => {

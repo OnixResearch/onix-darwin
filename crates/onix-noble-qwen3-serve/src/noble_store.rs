@@ -693,21 +693,102 @@ pub fn read_verified_castore_envelope(
     Ok((kind_tag, content))
 }
 
-/// P2P Noble Store helper: verify and return raw `(node.postcard, content)` bytes for a 64-hex
-/// castore object root so another fleet node can replicate missing objects with zero trust.
-pub fn read_verified_castore_object_pair(
+/// Maximum castore object payload size served over HTTP JSON (`/v1/noble/store/objects/<root>`),
+/// preventing OOM DoS if a client requests a multi-GiB model weight shard envelope.
+pub const MAX_HTTP_CASTORE_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// P2P Noble Store helper: verify `node.postcard` and enforce `max_bytes` BEFORE reading
+/// `content`, returning `(node.postcard, content)` for a 64-hex castore object root.
+pub fn read_verified_castore_object_pair_bounded(
     store_dir: &Path,
     root_hex: &str,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     if root_hex.len() != 64 || !root_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(format!("FAIL-CLOSED invalid 64-hex castore object `{root_hex}`"));
     }
     let root_name = format!("{MANTLE_CASTORE_PREFIX}{root_hex}");
-    let (_kind, content) = read_verified_castore_envelope(store_dir, &root_name)?;
-    let node_path = store_dir.join("mantle/castore").join(root_hex).join("node.postcard");
+    let env_dir = store_dir.join("mantle/castore").join(root_hex);
+    require_not_symlink(&env_dir)?;
+    let mut entries = BTreeSet::new();
+    for ent in fs::read_dir(&env_dir)
+        .map_err(|e| format!("FAIL-CLOSED read_dir `{}`: {e}", env_dir.display()))?
+    {
+        let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if !entries.insert(fname) {
+            return Err(format!("FAIL-CLOSED duplicate entry in `{root_name}`"));
+        }
+    }
+    if entries.len() != 2 || !entries.contains("content") || !entries.contains("node.postcard") {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` must contain exactly {{content, node.postcard}}"
+        ));
+    }
+    let node_path = env_dir.join("node.postcard");
+    let content_path = env_dir.join("content");
+    require_not_symlink(&node_path)?;
+    require_not_symlink(&content_path)?;
+
     let node_bytes = fs::read(&node_path)
         .map_err(|e| format!("read `{}`: {e}", node_path.display()))?;
+    if blake3::hash(&node_bytes).to_hex().as_str() != root_hex {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node.postcard BLAKE3 mismatch"
+        ));
+    }
+    if node_bytes.len() != MANTLE_CASTORE_NODE_LEN
+        || node_bytes[0..16] != MANTLE_CASTORE_NODE_MAGIC
+        || node_bytes[16] != 1
+    {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` invalid NOBLE-MANTLE-CN1 framing"
+        ));
+    }
+    let declared_size = u64::from_le_bytes(
+        node_bytes[19..27]
+            .try_into()
+            .map_err(|_| "size slice".to_string())?,
+    );
+    if declared_size > max_bytes {
+        return Err(format!(
+            "PAYLOAD_TOO_LARGE: castore `{root_name}` declared_size={declared_size} exceeds HTTP limit {max_bytes}"
+        ));
+    }
+    let disk_meta = fs::symlink_metadata(&content_path)
+        .map_err(|e| format!("stat `{}`: {e}", content_path.display()))?;
+    if disk_meta.len() > max_bytes {
+        return Err(format!(
+            "PAYLOAD_TOO_LARGE: castore `{root_name}` file size {} exceeds HTTP limit {max_bytes}",
+            disk_meta.len()
+        ));
+    }
+    let declared_payload_b3: [u8; 32] = node_bytes[27..59]
+        .try_into()
+        .map_err(|_| "b3 slice".to_string())?;
+    let content = fs::read(&content_path)
+        .map_err(|e| format!("read `{}`: {e}", content_path.display()))?;
+    if u64::try_from(content.len()).unwrap_or(u64::MAX) != declared_size {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` content size {} != node.size {declared_size}",
+            content.len()
+        ));
+    }
+    if *blake3::hash(&content).as_bytes() != declared_payload_b3 {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` content BLAKE3 mismatch"
+        ));
+    }
     Ok((node_bytes, content))
+}
+
+/// P2P Noble Store helper: verify and return raw `(node.postcard, content)` bytes for a 64-hex
+/// castore object root, bounded by [`MAX_HTTP_CASTORE_OBJECT_BYTES`] (`32 MiB`).
+pub fn read_verified_castore_object_pair(
+    store_dir: &Path,
+    root_hex: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    read_verified_castore_object_pair_bounded(store_dir, root_hex, MAX_HTTP_CASTORE_OBJECT_BYTES)
 }
 
 /// P2P Noble Store helper: verify an incoming `(node.postcard, content)` castore pair fail-closed
@@ -1344,8 +1425,12 @@ pub fn verify_noble_index_entries(
     let output_path = store_dir.join(format!("mantle/outputs/{UNIVERSAL_GPU_SLOT_ID}.json"));
 
     let mut counts = NobleIndexCounts::default();
+    let mut expected_contract_files = BTreeSet::new();
+    let mut expected_by_key_files = BTreeSet::new();
     for fnode in manifest.fn_catalog.values() {
-        let cpath = contracts_dir.join(format!("{}.json", fnode.contract_blake3));
+        let cname = format!("{}.json", fnode.contract_blake3);
+        expected_contract_files.insert(cname.clone());
+        let cpath = contracts_dir.join(&cname);
         require_not_symlink(&cpath)?;
         let craw = fs::read(&cpath)
             .map_err(|e| format!("FAIL-CLOSED read contract `{}`: {e}", cpath.display()))?;
@@ -1365,7 +1450,9 @@ pub fn verify_noble_index_entries(
         }
         counts.contracts += 1;
 
-        let kpath = by_key_dir.join(format!("fn__{}__arch{}.json", fnode.target, fnode.arch_id));
+        let kname = format!("fn__{}__arch{}.json", fnode.target, fnode.arch_id);
+        expected_by_key_files.insert(kname.clone());
+        let kpath = by_key_dir.join(&kname);
         require_not_symlink(&kpath)?;
         let kraw = fs::read(&kpath)
             .map_err(|e| format!("FAIL-CLOSED read by-key `{}`: {e}", kpath.display()))?;
@@ -1385,6 +1472,35 @@ pub fn verify_noble_index_entries(
             ));
         }
         counts.by_key += 1;
+    }
+
+    // Fail closed if any rogue/unexpected extra file or symlink was planted in contracts/ or by-key/
+    for (dir_label, dir_path, expected) in [
+        ("noble-index/contracts", &contracts_dir, &expected_contract_files),
+        ("noble-index/by-key", &by_key_dir, &expected_by_key_files),
+    ] {
+        require_not_symlink(dir_path)?;
+        let mut actual = BTreeSet::new();
+        for ent in fs::read_dir(dir_path)
+            .map_err(|e| format!("FAIL-CLOSED read_dir `{}`: {e}", dir_path.display()))?
+        {
+            let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+            require_not_symlink(&ent.path())?;
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if !expected.contains(&fname) {
+                return Err(format!(
+                    "FAIL-CLOSED unexpected rogue entry `{fname}` in `{dir_label}`"
+                ));
+            }
+            actual.insert(fname);
+        }
+        if actual.len() != expected.len() {
+            return Err(format!(
+                "FAIL-CLOSED `{dir_label}` entry count {} != expected {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
     }
 
     require_not_symlink(&recipe_path)?;
@@ -2209,6 +2325,24 @@ mod tests {
         assert!(
             resolve_verified_model_slot(&store_dir, "noble/test-model").is_err(),
             "1-byte model slot tamper MUST fail closed"
+        );
+
+        // Negative control 3: HTTP castore object read MUST fail with PAYLOAD_TOO_LARGE when > max_bytes
+        let shard_root_hex = verified.shard_paths[0]
+            .1
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .expect("shard root hex");
+        let err = read_verified_castore_object_pair_bounded(&store_dir, shard_root_hex, 16)
+            .expect_err("oversize castore object must fail closed before fs::read");
+        assert!(
+            err.starts_with("PAYLOAD_TOO_LARGE:"),
+            "expected PAYLOAD_TOO_LARGE, got `{err}`"
+        );
+        assert!(
+            read_verified_castore_object_pair_bounded(&store_dir, shard_root_hex, 1024).is_ok(),
+            "within-limit castore object must pass"
         );
 
         let _ = fs::remove_dir_all(&tmp);
