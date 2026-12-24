@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Proof-Carrying Noble `.npkg` v3 (`NPKG\x03\x00\x00\x00`) & `NFAT` v3 Borealis CoopMat
-//! Accelerator Loader for Apple M2 Ultra (`onix-darwin-core`).
+//! Pure-Core Structural Parser for Proof-Carrying Noble `.npkg` v3 (`NPKG\x03\x00\x00\x00`) &
+//! `NFAT` v3 Multi-Target Accelerator Slices (`onix-darwin-core`).
 //!
-//! Pure-core structural verifier + W^X RX (`mmap` -> `mprotect(PROT_READ | PROT_EXEC)`)
-//! execution binding for Noble-emitted Apple AMX v2 quantized tile kernels
-//! (`amx_v2_int4_lut_i32_tile`, `amx_v2_xnor_1bit_i32_tile`) and LMS-pinned `NFAT` v3
-//! Borealis `SPV_KHR_cooperative_matrix` SPIR-V 1.5 compute shaders (`8x8`, `32x32`, fused Q4).
+//! 100% safe pure-core structural parser (`0` `unsafe`, `0` OS/mmap/mprotect syscalls): parses
+//! `.npkg` v3 wire geometry, `ELF64 EM_AARCH64 ET_DYN` carrier metadata, `NPTB` proof-table
+//! presence, symtab bounds, and `NFAT` v3 SPIR-V / Apple Metal 3.1 / Blackwell PTX 8.8 slices.
 //!
 //! # Security Boundary
-//! Structural validation here checks `.npkg` v3 wire geometry, `ELF64 EM_AARCH64 ET_DYN`
-//! carrier, `NPTB` proof-table presence, and symtab bounds. Production admission MUST first
-//! pass cryptographic SP 800-208 LMS/HSS verification and `#![no_std]` `NoStdLeanKernel` CIC
-//! replay via `noble-verify-core::npkg_v3_core::verify_npkg_v3_and_admit` before calling
-//! [`NobleAdmittedAmxV2::seal_rx_from_admitted_npkg_v3`].
+//! This module NEVER maps or seals executable memory. W^X RX sealing lives exclusively in the
+//! single witness-gated reference monitor (`onix_noble_qwen3_serve::rx_seal::NobleAdmittedAmxV2::seal_rx`),
+//! which requires BOTH `&noble_verify_core::npkg_v3_core::NpkgV3Admitted` AND a linear
+//! `noble_verify_core::npkg_v3_core::SealPermit` at compile time.
 
 use std::fmt;
 
@@ -759,151 +757,6 @@ pub fn parse_nfat_v3_ptx_slice<'a>(
     Err(NobleNpkgAmxError::InvalidNfat(format!(
         "Blackwell PTX arch_id={expected_arch_id} not found in {slice_count}-slice NFAT v3"
     )))
-}
-
-/// W^X RX-sealed Apple M2 Ultra AMX v2 microkernel loader bound to an admitted Noble `.npkg` v3.
-#[cfg(target_arch = "aarch64")]
-pub struct NobleAdmittedAmxV2 {
-    rx_base: *mut libc::c_void,
-    map_len: usize,
-    lut_offset: usize,
-    xnor_offset: usize,
-}
-
-#[cfg(target_arch = "aarch64")]
-// SAFETY: Sealed `PROT_READ | PROT_EXEC` mapping is immutable and both AMX v2 kernels are
-// stateless 0-byte-stack pure functions safe to invoke concurrently across independent AMX clusters.
-unsafe impl Send for NobleAdmittedAmxV2 {}
-#[cfg(target_arch = "aarch64")]
-// SAFETY: See `Send` above.
-unsafe impl Sync for NobleAdmittedAmxV2 {}
-
-#[cfg(target_arch = "aarch64")]
-impl NobleAdmittedAmxV2 {
-    /// Parse an already-admitted Noble `.npkg` v3 container, seal its AArch64 `exec_text`
-    /// W^X (`PROT_READ | PROT_EXEC`), and resolve `amx_v2_int4_lut_i32_tile` +
-    /// `amx_v2_xnor_1bit_i32_tile` symtab offsets.
-    ///
-    /// # Safety
-    /// Caller must have verified cryptographic admission (LMS/HSS signature + `#![no_std]`
-    /// `NoStdLeanKernel` CIC replay via `noble-verify-core::verify_npkg_v3_and_admit`) and
-    /// confirmed Apple AMX v2 hardware support on the host CPU.
-    pub unsafe fn seal_rx_from_admitted_npkg_v3(
-        npkg_bytes: &[u8],
-    ) -> Result<Self, NobleNpkgAmxError> {
-        let view = parse_npkg_v3_structure(npkg_bytes)?;
-        let lut_sym = view
-            .symbols
-            .iter()
-            .find(|s| s.name == SYM_AMX_V2_INT4_LUT && s.stack_bound_bytes == 0)
-            .ok_or_else(|| {
-                NobleNpkgAmxError::InvalidSymbol(format!("missing `{SYM_AMX_V2_INT4_LUT}`"))
-            })?;
-        let xnor_sym = view
-            .symbols
-            .iter()
-            .find(|s| s.name == SYM_AMX_V2_XNOR_1BIT && s.stack_bound_bytes == 0)
-            .ok_or_else(|| {
-                NobleNpkgAmxError::InvalidSymbol(format!("missing `{SYM_AMX_V2_XNOR_1BIT}`"))
-            })?;
-
-        let page_size = 16_384usize;
-        let map_len = view.exec_text_bytes.len().div_ceil(page_size) * page_size;
-        // SAFETY: Anonymous private RW mapping followed by exact copy and W^X transition to RX.
-        let mem = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if mem == libc::MAP_FAILED {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
-            return Err(NobleNpkgAmxError::OsMapFailed(err));
-        }
-        // SAFETY: `mem` has `map_len >= view.exec_text_bytes.len()` writable bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                view.exec_text_bytes.as_ptr(),
-                mem.cast::<u8>(),
-                view.exec_text_bytes.len(),
-            );
-            if libc::mprotect(mem, map_len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
-                libc::munmap(mem, map_len);
-                return Err(NobleNpkgAmxError::OsMapFailed(err));
-            }
-        }
-        Ok(Self {
-            rx_base: mem,
-            map_len,
-            lut_offset: lut_sym.exec_offset,
-            xnor_offset: xnor_sym.exec_offset,
-        })
-    }
-
-    /// Invoke the W^X-sealed `amx_v2_int4_lut_i32_tile` (`16x64` `i32`) kernel.
-    ///
-    /// # Safety
-    /// Caller must satisfy alignment (`a_panel` 128B, `b_panel` 256B, `lut_64b` 64B,
-    /// `z_out_4096b` 128B) and buffer lengths for `k_octs`.
-    pub unsafe fn call_int4_lut_i32_tile(
-        &self,
-        a_panel: *const i8,
-        b_panel: *const u8,
-        lut_64b: *const i8,
-        z_out_4096b: *mut i32,
-        k_octs: u64,
-    ) -> Result<(), NobleNpkgAmxError> {
-        type LutFn = unsafe extern "C" fn(*const i8, *const u8, *const i8, *mut i32, u64) -> i64;
-        // SAFETY: `lut_offset` was validated 4-byte aligned within `rx_base[..map_len]`.
-        let f: LutFn = unsafe { std::mem::transmute(self.rx_base.cast::<u8>().add(self.lut_offset)) };
-        // SAFETY: Caller guarantees buffer alignment and lengths.
-        let rc = unsafe { f(a_panel, b_panel, lut_64b, z_out_4096b, k_octs) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(NobleNpkgAmxError::RuntimeGuard(rc))
-        }
-    }
-
-    /// Invoke the W^X-sealed `amx_v2_xnor_1bit_i32_tile` (`32x32` `i32`) kernel.
-    ///
-    /// # Safety
-    /// Caller must satisfy alignment (`a_quads` 256B, `b_quads` 256B, `z_out_4096b` 128B)
-    /// and buffer lengths for `k_quads`.
-    pub unsafe fn call_xnor_1bit_i32_tile(
-        &self,
-        a_quads: *const u16,
-        b_quads: *const u16,
-        z_out_4096b: *mut i32,
-        k_quads: u64,
-    ) -> Result<(), NobleNpkgAmxError> {
-        type XnorFn = unsafe extern "C" fn(*const u16, *const u16, *mut i32, u64) -> i64;
-        // SAFETY: `xnor_offset` was validated 4-byte aligned within `rx_base[..map_len]`.
-        let f: XnorFn =
-            unsafe { std::mem::transmute(self.rx_base.cast::<u8>().add(self.xnor_offset)) };
-        // SAFETY: Caller guarantees buffer alignment and lengths.
-        let rc = unsafe { f(a_quads, b_quads, z_out_4096b, k_quads) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(NobleNpkgAmxError::RuntimeGuard(rc))
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl Drop for NobleAdmittedAmxV2 {
-    fn drop(&mut self) {
-        // SAFETY: `rx_base` was returned by `mmap` with length `map_len`.
-        unsafe {
-            libc::munmap(self.rx_base, self.map_len);
-        }
-    }
 }
 
 #[cfg(test)]

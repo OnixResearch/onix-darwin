@@ -40,31 +40,24 @@ const MANTLE_CASTORE_NODE_LEN: usize = 59;
 const MANTLE_CHUNKED_MANIFEST_SCHEMA: &str = "noble-mantle-chunked-blob/v1";
 const KIND_PROOF_MANIFEST: u8 = 5;
 
+/// Mandatory Native Content-Addressed Noble Store root directory.
+///
+/// Legacy unverified flat bundle directories are forbidden by construction: every startup and
+/// verification entry point MUST pass hostile-store `mantle/castore` envelope verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NobleArtifactSource {
-    NobleStore(PathBuf),
-    LegacyBundleDir(PathBuf),
-}
+pub struct NobleStoreDir(PathBuf);
 
-impl NobleArtifactSource {
-    pub fn resolve(noble_store_dir: Option<PathBuf>, bundle_dir: PathBuf) -> Self {
-        if let Some(dir) = noble_store_dir {
-            return Self::NobleStore(dir);
-        }
-        if bundle_dir.join("noble_store_manifest.json").is_file() {
-            return Self::NobleStore(bundle_dir);
-        }
-        Self::LegacyBundleDir(bundle_dir)
+impl NobleStoreDir {
+    pub fn new(dir: PathBuf) -> Self {
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 
     pub fn display_path(&self) -> String {
-        match self {
-            Self::NobleStore(p) | Self::LegacyBundleDir(p) => p.display().to_string(),
-        }
-    }
-
-    pub fn is_noble_store(&self) -> bool {
-        matches!(self, Self::NobleStore(_))
+        self.0.display().to_string()
     }
 }
 
@@ -1038,84 +1031,9 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
     })
 }
 
-/// Load artifacts from either a native Content-Addressed Noble Store or a legacy flat bundle dir.
-pub fn load_noble_artifacts(source: &NobleArtifactSource) -> Result<LoadedNobleArtifacts, String> {
-    match source {
-        NobleArtifactSource::NobleStore(dir) => load_verified_noble_store(dir),
-        NobleArtifactSource::LegacyBundleDir(dir) => {
-            let mut artifacts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            let required = [
-                "noble_qwen3_m2_ultra.npkg",
-                "base_checkpoint.ndjson",
-                "lms_pubkey.bin",
-                "lms_sig.bin",
-                "lut_meaning_pin.bin",
-                "xnor_meaning_pin.bin",
-            ];
-            let optional = [
-                "noble_qwen3_borealis.nfat3",
-                "noble_apple_metal_msl31.nfat3",
-                "noble_blackwell_ptx88_sm121a.nfat3",
-                "nssa_gpu_vc_cert.lean",
-            ];
-            let mut total_bytes = 0u64;
-            for name in required {
-                let bytes = fs::read(dir.join(name))
-                    .map_err(|e| format!("read legacy bundle `{name}`: {e}"))?;
-                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                artifacts.insert(name.to_string(), bytes);
-            }
-            for name in optional {
-                if let Ok(bytes) = fs::read(dir.join(name)) {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    artifacts.insert(name.to_string(), bytes);
-                }
-            }
-            let hash_opt = |k: &str| {
-                artifacts
-                    .get(k)
-                    .map(|b| blake3::hash(b).to_hex().to_string())
-                    .unwrap_or_default()
-            };
-            Ok(LoadedNobleArtifacts {
-                store_status: NobleStoreStatus {
-                    mode: "legacy-flat-bundle".to_string(),
-                    manifest_schema: "legacy".to_string(),
-                    store_path: dir.display().to_string(),
-                    hostile_store_verified: false,
-                    backend: "flat-fs".to_string(),
-                    logical_prefix: "legacy".to_string(),
-                    manifest_blake3: String::new(),
-                    castore_envelopes_verified: 0,
-                    chunked_base_checkpoint_chunks: 0,
-                    fn_nodes_verified: 0,
-                    fn_chains_verified: 0,
-                    fn_fusions_verified: 0,
-                    total_logical_bytes: total_bytes,
-                    spirv_slice_count: usize::from(
-                        artifacts.contains_key("noble_qwen3_borealis.nfat3"),
-                    ) * 58,
-                    metal_slice_count: usize::from(
-                        artifacts.contains_key("noble_apple_metal_msl31.nfat3"),
-                    ) * 58,
-                    ptx_slice_count: usize::from(
-                        artifacts.contains_key("noble_blackwell_ptx88_sm121a.nfat3"),
-                    ) * 58,
-                    npkg_blake3: hash_opt("noble_qwen3_m2_ultra.npkg"),
-                    spirv_nfat_blake3: hash_opt("noble_qwen3_borealis.nfat3"),
-                    metal_nfat_blake3: hash_opt("noble_apple_metal_msl31.nfat3"),
-                    ptx_nfat_blake3: hash_opt("noble_blackwell_ptx88_sm121a.nfat3"),
-                    gpu_vcgen_lean_cert_blake3: hash_opt("nssa_gpu_vc_cert.lean"),
-                    composed_fn_chains: BTreeMap::new(),
-                },
-                artifacts,
-                fn_catalog: BTreeMap::new(),
-                fn_blobs: BTreeMap::new(),
-                composed_chains: BTreeMap::new(),
-                fn_fusions: BTreeMap::new(),
-            })
-        }
-    }
+/// Load and hostile-store verify all artifacts from a Native Content-Addressed Noble Store.
+pub fn load_noble_artifacts(store_dir: &NobleStoreDir) -> Result<LoadedNobleArtifacts, String> {
+    load_verified_noble_store(store_dir.path())
 }
 
 #[cfg(test)]

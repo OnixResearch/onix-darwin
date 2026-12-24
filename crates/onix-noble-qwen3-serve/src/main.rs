@@ -30,7 +30,7 @@ use crate::admit::{
 use crate::noble_store::{
     compose_custom_fn_chain, load_noble_artifacts, read_verified_castore_envelope,
     read_verified_castore_object_pair, verify_composed_fn_chain,
-    write_verified_castore_object_pair, ComposedFnChainSpec, NobleArtifactSource,
+    write_verified_castore_object_pair, ComposedFnChainSpec, NobleStoreDir,
     NobleStoreFnFusionNode, NobleStoreFnNode, NobleUniversalGpuStoreManifest,
 };
 use crate::qwen3::{ModelConfig, NobleQwen3Engine};
@@ -38,7 +38,7 @@ use crate::tokenizer::BpeTokenizer;
 use crate::vulkan::GpuBackendKind;
 
 struct AppState {
-    artifact_source: NobleArtifactSource,
+    artifact_source: NobleStoreDir,
     model_id: String,
     device_name: String,
     model_config: ModelConfig,
@@ -410,27 +410,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             } else if let Some(utf8_s) = req_json["payload_utf8"].as_str() {
                 utf8_s.as_bytes().to_vec()
             } else if req_json["from_store_self_rebind"].as_bool() == Some(true) {
-                match &state.artifact_source {
-                    NobleArtifactSource::NobleStore(dir) => {
-                        match read_verified_castore_envelope(dir, &old_node.castore_root) {
-                            Ok((_k, b)) => b,
-                            Err(e) => {
-                                write_http(
-                                    &mut stream,
-                                    "403 Forbidden",
-                                    "application/json",
-                                    &json!({"hotswapped": false, "fail_closed": true, "error": e}).to_string(),
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    NobleArtifactSource::LegacyBundleDir(_) => {
+                match read_verified_castore_envelope(
+                    state.artifact_source.path(),
+                    &old_node.castore_root,
+                ) {
+                    Ok((_k, b)) => b,
+                    Err(e) => {
                         write_http(
                             &mut stream,
-                            "400 Bad Request",
+                            "403 Forbidden",
                             "application/json",
-                            r#"{"error":"from_store_self_rebind requires native Noble Store"}"#,
+                            &json!({"hotswapped": false, "fail_closed": true, "error": e}).to_string(),
                         );
                         return;
                     }
@@ -626,54 +616,36 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
         }
         ("GET", "/v1/noble/store/manifest") => {
-            match &state.artifact_source {
-                NobleArtifactSource::NobleStore(dir) => {
-                    match std::fs::read_to_string(dir.join("noble_store_manifest.json")) {
-                        Ok(raw) => write_http(&mut stream, "200 OK", "application/json", &raw),
-                        Err(e) => write_http(
-                            &mut stream,
-                            "404 Not Found",
-                            "application/json",
-                            &json!({"error": format!("read manifest: {e}")}).to_string(),
-                        ),
-                    }
-                }
-                NobleArtifactSource::LegacyBundleDir(_) => write_http(
+            match std::fs::read_to_string(
+                state.artifact_source.path().join("noble_store_manifest.json"),
+            ) {
+                Ok(raw) => write_http(&mut stream, "200 OK", "application/json", &raw),
+                Err(e) => write_http(
                     &mut stream,
                     "404 Not Found",
                     "application/json",
-                    r#"{"error":"legacy flat bundle has no Noble Store manifest"}"#,
+                    &json!({"error": format!("read manifest: {e}")}).to_string(),
                 ),
             }
         }
         ("GET", p) if p.starts_with("/v1/noble/store/objects/") => {
             let root_hex = p.trim_start_matches("/v1/noble/store/objects/");
-            match &state.artifact_source {
-                NobleArtifactSource::NobleStore(dir) => {
-                    match read_verified_castore_object_pair(dir, root_hex) {
-                        Ok((node_bytes, content_bytes)) => {
-                            let resp = json!({
-                                "root_hex": root_hex,
-                                "node_postcard_hex": encode_hex(&node_bytes),
-                                "content_hex": encode_hex(&content_bytes),
-                                "content_len": content_bytes.len(),
-                                "content_blake3": blake3::hash(&content_bytes).to_hex().to_string(),
-                            });
-                            write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
-                        }
-                        Err(e) => write_http(
-                            &mut stream,
-                            "404 Not Found",
-                            "application/json",
-                            &json!({"error": e}).to_string(),
-                        ),
-                    }
+            match read_verified_castore_object_pair(state.artifact_source.path(), root_hex) {
+                Ok((node_bytes, content_bytes)) => {
+                    let resp = json!({
+                        "root_hex": root_hex,
+                        "node_postcard_hex": encode_hex(&node_bytes),
+                        "content_hex": encode_hex(&content_bytes),
+                        "content_len": content_bytes.len(),
+                        "content_blake3": blake3::hash(&content_bytes).to_hex().to_string(),
+                    });
+                    write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
                 }
-                NobleArtifactSource::LegacyBundleDir(_) => write_http(
+                Err(e) => write_http(
                     &mut stream,
                     "404 Not Found",
                     "application/json",
-                    r#"{"error":"legacy flat bundle has no castore objects"}"#,
+                    &json!({"error": e}).to_string(),
                 ),
             }
         }
@@ -694,10 +666,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let local_store_dir = if let Some(d) = req_json["target_store_dir"].as_str() {
                 PathBuf::from(d)
             } else {
-                match &state.artifact_source {
-                    NobleArtifactSource::NobleStore(d) => d.clone(),
-                    NobleArtifactSource::LegacyBundleDir(d) => d.clone(),
-                }
+                state.artifact_source.path().to_path_buf()
             };
             let t_sync = Instant::now();
             let (st_code, manifest_raw) =
@@ -1625,8 +1594,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 }
 
 fn main() -> Result<(), String> {
-    let mut bundle_dir = PathBuf::from("/var/lib/noble-qwen3-serve/bundle");
-    let mut noble_store_dir: Option<PathBuf> = None;
+    let mut noble_store_dir = PathBuf::from("/var/lib/noble-store");
     let mut model_dir = PathBuf::from("/nix/store/7ycvwdnzvlar60l66sw8i9dms4czkcl9-mlx-review-assets/model");
     let mut draft_model_dir: Option<PathBuf> = None;
     let mut tokenizer_path: Option<PathBuf> = None;
@@ -1656,8 +1624,7 @@ fn main() -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--bundle-dir" => { i += 1; bundle_dir = PathBuf::from(&args[i]); }
-            "--noble-store-dir" => { i += 1; noble_store_dir = Some(PathBuf::from(&args[i])); }
+            "--noble-store-dir" => { i += 1; noble_store_dir = PathBuf::from(&args[i]); }
             "--backend" => { i += 1; backend_kind = GpuBackendKind::parse(&args[i])?; }
             "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
             "--draft-model-dir" => { i += 1; draft_model_dir = Some(PathBuf::from(&args[i])); }
@@ -1714,7 +1681,7 @@ fn main() -> Result<(), String> {
         i += 1;
     }
 
-    let artifact_source = NobleArtifactSource::resolve(noble_store_dir, bundle_dir);
+    let artifact_source = NobleStoreDir::new(noble_store_dir);
 
     if verify_metal_bundle {
         let admitted_metal = admit_noble_metal_bundle(&artifact_source)?;
@@ -1746,9 +1713,8 @@ fn main() -> Result<(), String> {
     }
 
     eprintln!(
-        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 58x3=174 Universal GPU NFAT v3 admission from {} (noble_store={})...",
-        artifact_source.display_path(),
-        artifact_source.is_noble_store()
+        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 58x3=174 Universal GPU NFAT v3 admission from {} (native-noble-store)...",
+        artifact_source.display_path()
     );
     let admitted = admit_noble_bundle(&artifact_source)?;
     eprintln!(
