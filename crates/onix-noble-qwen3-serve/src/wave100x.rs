@@ -217,7 +217,7 @@ impl RadixKvCache {
         let dir = self.disk_dir.as_ref()?;
         let idx_path = self.key_index_path(key)?;
         let idx_meta = std::fs::symlink_metadata(&idx_path).ok()?;
-        if idx_meta.file_type().is_symlink() {
+        if idx_meta.file_type().is_symlink() || idx_meta.len() > 4096 {
             self.castore_tamper_rejections += 1;
             return None;
         }
@@ -264,7 +264,15 @@ impl RadixKvCache {
             self.castore_tamper_rejections += 1;
             return None;
         }
-        let node_bytes = std::fs::read(env_dir.join("node.postcard")).ok()?;
+        let node_path = env_dir.join("node.postcard");
+        if std::fs::symlink_metadata(&node_path)
+            .map(|m| m.len() != KV_CASTORE_NODE_LEN as u64)
+            .unwrap_or(true)
+        {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
+        let node_bytes = std::fs::read(&node_path).ok()?;
         if node_bytes.len() != KV_CASTORE_NODE_LEN
             || node_bytes[0..16] != KV_CASTORE_MAGIC
             || node_bytes[16] != 1

@@ -650,6 +650,14 @@ pub fn read_verified_castore_envelope(
     require_not_symlink(&node_path)?;
     require_not_symlink(&content_path)?;
 
+    let node_meta = fs::symlink_metadata(&node_path)
+        .map_err(|e| format!("stat `{}`: {e}", node_path.display()))?;
+    if node_meta.len() != MANTLE_CASTORE_NODE_LEN as u64 {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node.postcard size {} != {MANTLE_CASTORE_NODE_LEN}",
+            node_meta.len()
+        ));
+    }
     let node_bytes = fs::read(&node_path)
         .map_err(|e| format!("read `{}`: {e}", node_path.display()))?;
     let actual_root_hex = blake3::hash(&node_bytes).to_hex().to_string();
@@ -672,6 +680,19 @@ pub fn read_verified_castore_envelope(
             .try_into()
             .map_err(|_| "size slice".to_string())?,
     );
+    if declared_size > MAX_HTTP_CASTORE_OBJECT_BYTES {
+        return Err(format!(
+            "PAYLOAD_TOO_LARGE: castore `{root_name}` declared_size={declared_size} exceeds limit {MAX_HTTP_CASTORE_OBJECT_BYTES}"
+        ));
+    }
+    let content_meta = fs::symlink_metadata(&content_path)
+        .map_err(|e| format!("stat `{}`: {e}", content_path.display()))?;
+    if content_meta.len() > MAX_HTTP_CASTORE_OBJECT_BYTES {
+        return Err(format!(
+            "PAYLOAD_TOO_LARGE: castore `{root_name}` file size {} exceeds limit {MAX_HTTP_CASTORE_OBJECT_BYTES}",
+            content_meta.len()
+        ));
+    }
     let declared_payload_b3: [u8; 32] = node_bytes[27..59]
         .try_into()
         .map_err(|_| "b3 slice".to_string())?;
@@ -730,6 +751,14 @@ pub fn read_verified_castore_object_pair_bounded(
     require_not_symlink(&node_path)?;
     require_not_symlink(&content_path)?;
 
+    let node_meta = fs::symlink_metadata(&node_path)
+        .map_err(|e| format!("stat `{}`: {e}", node_path.display()))?;
+    if node_meta.len() != MANTLE_CASTORE_NODE_LEN as u64 {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node.postcard size {} != {MANTLE_CASTORE_NODE_LEN}",
+            node_meta.len()
+        ));
+    }
     let node_bytes = fs::read(&node_path)
         .map_err(|e| format!("read `{}`: {e}", node_path.display()))?;
     if blake3::hash(&node_bytes).to_hex().as_str() != root_hex {
@@ -1554,6 +1583,64 @@ pub fn verify_noble_index_entries(
         return Err("FAIL-CLOSED mantle/outputs digest/binding mismatch".to_string());
     }
     counts.outputs = 1;
+
+    // Enforce zero rogue/unexpected files or symlinks across recipes/, outputs/, slots/, active-meta/
+    let singleton_name = format!("{UNIVERSAL_GPU_SLOT_ID}.json");
+    for (dir_label, dir_path) in [
+        ("noble-index/recipes", store_dir.join("noble-index/recipes")),
+        ("mantle/outputs", store_dir.join("mantle/outputs")),
+    ] {
+        require_not_symlink(&dir_path)?;
+        let mut seen = BTreeSet::new();
+        for ent in fs::read_dir(&dir_path)
+            .map_err(|e| format!("FAIL-CLOSED read_dir `{}`: {e}", dir_path.display()))?
+        {
+            let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+            require_not_symlink(&ent.path())?;
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname != singleton_name {
+                return Err(format!(
+                    "FAIL-CLOSED unexpected rogue entry `{fname}` in `{dir_label}`"
+                ));
+            }
+            seen.insert(fname);
+        }
+        if seen.len() != 1 {
+            return Err(format!("FAIL-CLOSED `{dir_label}` missing `{singleton_name}`"));
+        }
+    }
+    for (dir_label, dir_path) in [
+        ("noble-index/slots", store_dir.join("noble-index/slots")),
+        ("noble-index/active-meta", store_dir.join("noble-index/active-meta")),
+    ] {
+        require_not_symlink(&dir_path)?;
+        for ent in fs::read_dir(&dir_path)
+            .map_err(|e| format!("FAIL-CLOSED read_dir `{}`: {e}", dir_path.display()))?
+        {
+            let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+            require_not_symlink(&ent.path())?;
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname == singleton_name {
+                continue;
+            }
+            if !(fname.starts_with("model__") && fname.ends_with(".json")) {
+                return Err(format!(
+                    "FAIL-CLOSED unexpected rogue entry `{fname}` in `{dir_label}`"
+                ));
+            }
+            let raw = fs::read(ent.path())
+                .map_err(|e| format!("FAIL-CLOSED read `{dir_label}/{fname}`: {e}"))?;
+            let mslot: NobleModelSlotV1 = serde_json::from_slice(&raw)
+                .map_err(|e| format!("FAIL-CLOSED parse `{dir_label}/{fname}`: {e}"))?;
+            if mslot.schema != NOBLE_MODEL_SLOT_SCHEMA_V1
+                || mslot.slot_blake3 != compute_model_slot_blake3(&mslot)
+            {
+                return Err(format!(
+                    "FAIL-CLOSED invalid model slot digest `{dir_label}/{fname}`"
+                ));
+            }
+        }
+    }
     Ok(counts)
 }
 
@@ -1644,6 +1731,14 @@ pub fn verify_castore_envelope_streaming(
     require_not_symlink(&node_path)?;
     require_not_symlink(&content_path)?;
 
+    let node_meta = fs::symlink_metadata(&node_path)
+        .map_err(|e| format!("FAIL-CLOSED stat `{}`: {e}", node_path.display()))?;
+    if node_meta.len() != MANTLE_CASTORE_NODE_LEN as u64 {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node.postcard size {} != {MANTLE_CASTORE_NODE_LEN}",
+            node_meta.len()
+        ));
+    }
     let node_bytes = fs::read(&node_path)
         .map_err(|e| format!("FAIL-CLOSED read `{}`: {e}", node_path.display()))?;
     if blake3::hash(&node_bytes).to_hex().as_str() != root_hex {
@@ -2344,6 +2439,100 @@ mod tests {
             read_verified_castore_object_pair_bounded(&store_dir, shard_root_hex, 1024).is_ok(),
             "within-limit castore object must pass"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn noble_index_rejects_rogue_files_in_all_6_dirs_and_oversize_node_postcard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onix-noble-index-rogue-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("mantle/castore")).expect("mkdir castore");
+
+        let fn_bytes = b"dummy-kernel-payload";
+        let (fn_root, fn_b3) =
+            write_castore_envelope_bytes(&tmp, KIND_ARTIFACT_BYTES, fn_bytes).expect("write fn");
+        let fn_id = "spirv::arch14::noble_embed_q4".to_string();
+        let mut fn_catalog = BTreeMap::new();
+        fn_catalog.insert(
+            fn_id.clone(),
+            NobleStoreFnNode {
+                fn_id: fn_id.clone(),
+                target: "spirv".to_string(),
+                arch_id: 14,
+                spirv_arch_id: 14,
+                entry_name: "noble_embed_q4".to_string(),
+                castore_root: fn_root.clone(),
+                fn_blake3: fn_b3,
+                contract_blake3: compute_fn_contract_blake3("spirv", 14, 14, "noble_embed_q4"),
+                byte_len: fn_bytes.len() as u64,
+                payload_kind_tag: KIND_ARTIFACT_BYTES,
+            },
+        );
+        let mut manifest = NobleUniversalGpuStoreManifest {
+            schema: NOBLE_STORE_MANIFEST_SCHEMA_V2.to_string(),
+            backend: "snix".to_string(),
+            logical_prefix: "/noble/universal-gpu/v3".to_string(),
+            trust_policy_id: "noble-hostile-store-reverify-v1".to_string(),
+            spirv_slice_count: 1,
+            metal_slice_count: 0,
+            ptx_slice_count: 0,
+            npkg_blake3: "1".repeat(64),
+            spirv_nfat_blake3: "2".repeat(64),
+            metal_nfat_blake3: "3".repeat(64),
+            ptx_nfat_blake3: "4".repeat(64),
+            gpu_vcgen_lean_cert_blake3: "5".repeat(64),
+            base_checkpoint_blake3: "6".repeat(64),
+            artifacts: BTreeMap::new(),
+            fn_catalog,
+            fn_chains: BTreeMap::new(),
+            fn_fusions: BTreeMap::new(),
+            manifest_blake3: String::new(),
+        };
+        manifest.manifest_blake3 = recompute_manifest_blake3(&manifest);
+        publish_noble_index_entries(&tmp, &manifest, fn_bytes.len() as u64).expect("publish");
+        verify_noble_index_entries(&tmp, &manifest).expect("clean index must pass");
+
+        // Plant a rogue file in each of the 6 verified directories and assert FAIL-CLOSED!
+        for rel_dir in [
+            "noble-index/contracts",
+            "noble-index/by-key",
+            "noble-index/recipes",
+            "noble-index/slots",
+            "noble-index/active-meta",
+            "mantle/outputs",
+        ] {
+            let rogue = tmp.join(rel_dir).join("rogue_injected.json");
+            fs::write(&rogue, b"{}").expect("plant rogue");
+            assert!(
+                verify_noble_index_entries(&tmp, &manifest).is_err(),
+                "rogue file in `{rel_dir}` MUST fail closed"
+            );
+            fs::remove_file(&rogue).expect("remove rogue");
+        }
+        verify_noble_index_entries(&tmp, &manifest).expect("restored index must pass");
+
+        // Oversize node.postcard (60 bytes instead of 59) MUST be rejected before fs::read
+        let root_hex = fn_root.strip_prefix(MANTLE_CASTORE_PREFIX).expect("prefix");
+        let node_path = tmp.join("mantle/castore").join(root_hex).join("node.postcard");
+        let orig_node = fs::read(&node_path).expect("read node");
+        let mut oversized = orig_node.clone();
+        oversized.push(0xAA);
+        fs::write(&node_path, &oversized).expect("write oversized node");
+        assert!(read_verified_castore_envelope(&tmp, &fn_root).is_err());
+        assert!(read_verified_castore_object_pair_bounded(&tmp, root_hex, 1024).is_err());
+        assert!(verify_castore_envelope_streaming(
+            &tmp,
+            &fn_root,
+            KIND_ARTIFACT_BYTES,
+            fn_bytes.len() as u64,
+            &blake3::hash(fn_bytes).to_hex()
+        )
+        .is_err());
+        fs::write(&node_path, &orig_node).expect("restore node");
 
         let _ = fs::remove_dir_all(&tmp);
     }

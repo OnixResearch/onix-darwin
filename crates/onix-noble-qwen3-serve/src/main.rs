@@ -964,31 +964,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/v1/noble/store/sync-from") => {
-            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            let Some(peer_url) = req_json["peer_url"].as_str() else {
-                write_http(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json",
-                    r#"{"error":"missing peer_url (e.g. http://127.0.0.1:13306)"}"#,
-                );
-                return;
-            };
-            let local_store_dir = if let Some(d) = req_json["target_store_dir"].as_str() {
-                PathBuf::from(d)
-            } else {
-                state.artifact_source.path().to_path_buf()
-            };
-            match sync_noble_store_from_peer(peer_url, &local_store_dir) {
-                Ok(resp) => write_http(&mut stream, "200 OK", "application/json", &resp.to_string()),
-                Err((status, err)) => write_http(
-                    &mut stream,
-                    status,
-                    "application/json",
-                    &json!({"synced": false, "fail_closed": status == "403 Forbidden", "error": err})
-                        .to_string(),
-                ),
-            }
+            // FAIL-CLOSED: Never permit unauthenticated HTTP callers to trigger SSRF or write
+            // files to caller-supplied `target_store_dir`. Use the operator CLI subcommand:
+            //   `onix-noble-qwen3-serve sync-store --from <peer-url> --noble-store-dir <dir>`
+            write_http(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                r#"{"synced":false,"fail_closed":true,"error":"FAIL-CLOSED: HTTP store mutation/SSRF disabled; use operator CLI `onix-noble-qwen3-serve sync-store --from <peer-url> --noble-store-dir <dir>`"}"#,
+            );
         }
         ("POST", "/v1/noble/store/verify") => {
             match load_noble_artifacts(&state.artifact_source) {
