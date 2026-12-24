@@ -465,7 +465,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 + 65x3=195 Universal GPU Shaders [65 SPIR-V + 65 Apple Metal 3.1 + 65 Blackwell PTX 8.8], Wave 20 64x64x64 8-SG Prefill CoopMat [arch 53 v4] + 4-Head GQA Q4-KV [arch 70] + Wave 19 CoopMat [arch 69] + Wave 18 Roofline + H2O [arch 61+60] + Batched MoE [arch 31+62+63])",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 + 71x3=213 Universal GPU Shaders [71 SPIR-V + 71 Apple Metal 3.1 + 71 Blackwell PTX 8.8], Wave 21 FlashAttention-2 8Tx4H [arch 71] + 1-Dispatch Batched MoE Routers [arch 72+73] + O(1)-Dispatch Meta-Indexed RoPE/KV-Q4/Argmax [arch 74+75+76+24] + B=64 Continuous Batching + Wave 20 CoopMat [arch 53 v4 + 69 v3])",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
                 "draft_model_config": state.draft_config,
@@ -1964,7 +1964,7 @@ fn main() -> Result<(), String> {
     }
 
     eprintln!(
-        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 64x3=192 Universal GPU NFAT v3 admission from {} (native-noble-store)...",
+        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 71x3=213 Universal GPU NFAT v3 admission from {} (native-noble-store)...",
         artifact_source.display_path()
     );
     let admitted = admit_noble_bundle(&artifact_source)?;
