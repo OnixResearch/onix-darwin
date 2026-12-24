@@ -48,8 +48,11 @@ const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x0000_0002;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
 const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
+const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: VkFlags = 0x0001_0000;
 const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
+const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
+const VK_ACCESS_MEMORY_WRITE_BIT: VkFlags = 0x0001_0000;
 
 #[repr(C)]
 struct VkApplicationInfo {
@@ -1843,17 +1846,24 @@ impl VulkanContext {
 
     pub fn cmd_barrier(&self) {
         if let GpuBackend::Vulkan(ref vk) = self.backend {
+            // Apple M2 Ultra (G14D dual-die UltraFusion) Borealis coherency invariant:
+            // `VK_ACCESS_MEMORY_WRITE_BIT -> VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT`
+            // with `ALL_COMMANDS_BIT` guarantees cross-die L2/SLC visibility between high-occupancy
+            // batched compute dispatches (fixing non-deterministic races under `stream_prefill_chunk`).
             let bar = VkMemoryBarrier {
                 s_type: 46,
                 p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                src_access_mask: VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_MEMORY_READ_BIT
+                    | VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT,
             };
             unsafe {
                 (vk.fns.cmd_pipeline_barrier)(
                     vk.cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                     0,
                     1,
                     &bar,

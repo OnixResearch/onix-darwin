@@ -51,7 +51,7 @@ impl BatchScheduler {
         let coalesce_ms = std::env::var("NOBLE_BATCH_COALESCE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(3)
+            .unwrap_or(8)
             .min(50);
         Self {
             queue: Mutex::new(VecDeque::new()),
