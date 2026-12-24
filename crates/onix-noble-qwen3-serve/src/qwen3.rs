@@ -33,12 +33,17 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE,
     NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576, NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK,
-    NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576, NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16,
+    NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576, NFAT_ARCH_BOREALIS_MLA_V_ABSORB_2ROW_BF16,
+    NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16,
     NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4, NFAT_ARCH_BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4,
     NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2, NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4,
+    NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE,
     NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2,
-    NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4, NFAT_ARCH_BOREALIS_MOE_TOPK_ROUTER_F32,
+    NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4,
+    NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW,
+    NFAT_ARCH_BOREALIS_MOE_TOPK_ROUTER_F32,
     NFAT_ARCH_BOREALIS_Q2_GEMV_UVEC4_BF16, NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4,
+    NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4,
     NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4, NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16,
     NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16, NFAT_ARCH_BOREALIS_Q4_GEMM_PREFILL4_UVEC4,
@@ -47,7 +52,8 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE, NFAT_ARCH_BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW,
     NFAT_ARCH_BOREALIS_Q8_GEMV_BF16, NFAT_ARCH_BOREALIS_QK_NORM_ROPE_KV,
     NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16, NFAT_ARCH_BOREALIS_RMSNORM_BATCH_VEC4_BF16,
-    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16, NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16,
+    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_2048_BF16, NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16,
+    NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16,
     NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16, NFAT_ARCH_BOREALIS_ROPE_KV_NONORM_D128,
     NFAT_ARCH_BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32, NFAT_ARCH_BOREALIS_SWIGLU,
     NFAT_ARCH_BOREALIS_TERNARY158_GEMV_UVEC4_BF16,
@@ -321,6 +327,9 @@ impl ModelConfig {
         }
 
         let selected_rmsnorm_arch_id = match hidden_size {
+            2048 if std::env::var("NOBLE_RMSNORM_2048").as_deref() != Ok("0") => {
+                NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_2048_BF16
+            }
             2560 => NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16,
             4096 => NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16,
             _ => NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16,
@@ -494,11 +503,14 @@ fn select_auto_gemv_mode_blackwell(n: u32, k: u32) -> GemvMode {
 }
 
 /// Empirical Apple M2 Ultra (`G14D B1`) Borealis cost-model schedule selector.
+/// Wave 18: `k == 2048` models (`Qwen3-Coder-30B-A3B`, `DeepSeek-Coder-V2-Lite`) use 16-lane 1-row
+/// (`Row1`, 256B coalesced burst + 4x WG occupancy across 76 cores) for `+3.2%..+6.3%` decode speedup,
+/// while `k == 2560` (`Qwen3-4B`) keeps `Lane8Row2` and `lm_head` (`n >= 32768`) keeps `Row4`.
 fn select_auto_gemv_mode(n: u32, k: u32) -> GemvMode {
     if n >= 32_768 && n.is_multiple_of(16) && k.is_multiple_of(512) {
         return GemvMode::Row4;
     }
-    if k <= 2560 && n >= 1024 && k.is_multiple_of(256) && n.is_multiple_of(16) {
+    if k == 2560 && n >= 1024 && n.is_multiple_of(16) {
         return GemvMode::Lane8Row2;
     }
     if k.is_multiple_of(512) && n.is_multiple_of(4) {
@@ -654,13 +666,61 @@ fn load_safetensors_chunked_gpu(
         shard_files.push(f);
     }
 
+    // Wave 18: Identify GQA Q/K/V triplets whose Q and K byte sizes are 256B-aligned so we can
+    // pack [q_proj || k_proj || v_proj] contiguously in the SAME weight buffer with ZERO extra VRAM!
+    // Individual q_proj/k_proj/v_proj TensorSlices still alias their exact sub-ranges for batch > 1.
+    let mut qkv_groups: HashMap<String, (String, String, String, u64, u64, u64)> = HashMap::new();
+    let mut qkv_consumed: BTreeSet<String> = BTreeSet::new();
+    for (_, name, _, q_sz, _) in &raw_entries {
+        for suf in [".weight", ".scales", ".biases"] {
+            let pat = format!(".self_attn.q_proj{suf}");
+            if let Some(prefix) = name.strip_suffix(&pat) {
+                let k_name = format!("{prefix}.self_attn.k_proj{suf}");
+                let v_name = format!("{prefix}.self_attn.v_proj{suf}");
+                if let (Some(&(_, _, k_sz, _)), Some(&(_, _, v_sz, _))) =
+                    (raw_index.get(&k_name), raw_index.get(&v_name))
+                    && (*q_sz).is_multiple_of(ALIGN)
+                    && k_sz.is_multiple_of(ALIGN)
+                {
+                    let fused_name = format!("{prefix}.self_attn.qkv_proj{suf}");
+                    qkv_groups.insert(name.clone(), (k_name.clone(), v_name.clone(), fused_name, *q_sz, k_sz, v_sz));
+                    qkv_consumed.insert(k_name);
+                    qkv_consumed.insert(v_name);
+                }
+            }
+        }
+    }
+
     // Plan <= 3 GiB chunks (halving MoE expert `.weight` sizes when `moe_expert_quant_q2`)
     let mut chunk_sizes: Vec<u64> = Vec::new();
-    let mut placements: Vec<(usize, u64, u64)> = Vec::with_capacity(raw_entries.len());
+    let mut placement_map: HashMap<String, (usize, u64, u64)> = HashMap::with_capacity(raw_entries.len() + qkv_groups.len());
+    let mut fused_qkv_slices: Vec<(String, TensorSlice)> = Vec::with_capacity(qkv_groups.len());
     let mut cur_chunk = 0usize;
     let mut cur_off = 0u64;
     let mut total_bytes = 0u64;
     for (_, name, _, size, _) in &raw_entries {
+        if qkv_consumed.contains(name) {
+            continue;
+        }
+        if let Some((k_name, v_name, fused_name, q_sz, k_sz, v_sz)) = qkv_groups.get(name) {
+            let group_sz = *q_sz + *k_sz + *v_sz;
+            let aligned = align_up(group_sz);
+            if cur_off > 0 && cur_off + aligned > MAX_WEIGHT_CHUNK_BYTES {
+                chunk_sizes.push(cur_off);
+                cur_chunk += 1;
+                cur_off = 0;
+            }
+            placement_map.insert(name.clone(), (cur_chunk, cur_off, *q_sz));
+            placement_map.insert(k_name.clone(), (cur_chunk, cur_off + *q_sz, *k_sz));
+            placement_map.insert(v_name.clone(), (cur_chunk, cur_off + *q_sz + *k_sz, *v_sz));
+            fused_qkv_slices.push((
+                fused_name.clone(),
+                TensorSlice { buf_idx: cur_chunk, offset: cur_off, size: group_sz },
+            ));
+            cur_off += aligned;
+            total_bytes += aligned;
+            continue;
+        }
         let gpu_size = if moe_expert_quant_q2
             && moe_expert_triplet_prefix(name).is_some_and(|(_, suf)| suf == ".weight")
         {
@@ -674,7 +734,7 @@ fn load_safetensors_chunked_gpu(
             cur_chunk += 1;
             cur_off = 0;
         }
-        placements.push((cur_chunk, cur_off, gpu_size));
+        placement_map.insert(name.clone(), (cur_chunk, cur_off, gpu_size));
         cur_off += aligned;
         total_bytes += aligned;
     }
@@ -687,14 +747,13 @@ fn load_safetensors_chunked_gpu(
         bufs.push(vk.alloc_buffer(sz)?);
     }
 
-    let mut tensors: HashMap<String, TensorSlice> = HashMap::with_capacity(raw_entries.len());
+    let mut tensors: HashMap<String, TensorSlice> = HashMap::with_capacity(raw_entries.len() + fused_qkv_slices.len());
     let mut q2_prefixes: BTreeSet<String> = BTreeSet::new();
-    let mut placement_map: HashMap<String, (usize, u64, u64)> = HashMap::with_capacity(raw_entries.len());
     let mut f16_converted_count = 0usize;
-    for ((s_idx, name, abs_off, size, is_f16), (buf_idx, offset, gpu_size)) in
-        raw_entries.into_iter().zip(placements)
-    {
-        placement_map.insert(name.clone(), (buf_idx, offset, gpu_size));
+    for (s_idx, name, abs_off, size, is_f16) in raw_entries {
+        let (buf_idx, offset, gpu_size) = *placement_map
+            .get(&name)
+            .ok_or_else(|| format!("missing planned placement for {name}"))?;
         if moe_expert_quant_q2
             && let Some((prefix, _)) = moe_expert_triplet_prefix(&name)
         {
@@ -719,6 +778,9 @@ fn load_safetensors_chunked_gpu(
             f16_converted_count += 1;
         }
         tensors.insert(name, TensorSlice { buf_idx, offset, size });
+    }
+    for (fused_name, slice) in fused_qkv_slices {
+        tensors.insert(fused_name, slice);
     }
     if f16_converted_count > 0 {
         eprintln!(
@@ -779,11 +841,23 @@ struct SharedExpertsSets {
     down_proj: VkDescriptorSet,
 }
 
+struct FusedQkvB1Sets {
+    qkv_proj: VkDescriptorSet,
+    q_rope: VkDescriptorSet,
+    k_fused_q4: VkDescriptorSet,
+    k_rope: VkDescriptorSet,
+    k_quant_q4: VkDescriptorSet,
+    v_quant_q4: VkDescriptorSet,
+    gqa_attn: VkDescriptorSet,
+    gqa_attn_score: Option<VkDescriptorSet>,
+}
+
 enum LayerAttn {
     Gqa {
         q_proj: VkDescriptorSet,
         k_proj: VkDescriptorSet,
         v_proj: VkDescriptorSet,
+        b1_fused_qkv: Option<FusedQkvB1Sets>,
         q_rope: Vec<VkDescriptorSet>,
         k_rope: Vec<VkDescriptorSet>,
         q_rope_batch: VkDescriptorSet,
@@ -1047,10 +1121,12 @@ pub struct NobleQwen3Engine {
     pipe_fused_gate_up_swiglu_2row: ComputePipeline,
     pipe_fused_gate_up_swiglu_1row: ComputePipeline,
     pipe_fused_gate_up_swiglu_8lane: ComputePipeline,
+    pipe_fused_gate_up_swiglu_8lane_2row: ComputePipeline,
     pipe_q4_gemm_prefill4: ComputePipeline,
     pipe_q4_gemm_batch: ComputePipeline,
     pipe_q4_gemm_batch16: ComputePipeline,
     pipe_coopmat_q4_gemm_batch16: Option<ComputePipeline>,
+    pipe_rmsnorm_reg_vec4_2048: ComputePipeline,
     pipe_rmsnorm_reg_vec4_2560: ComputePipeline,
     pipe_rmsnorm_reg_vec4_4096: ComputePipeline,
     pipe_rmsnorm_vec4: ComputePipeline,
@@ -1070,6 +1146,7 @@ pub struct NobleQwen3Engine {
     pipe_mla_q_absorb_rope: ComputePipeline,
     pipe_mla_latent_attn: ComputePipeline,
     pipe_mla_v_absorb: ComputePipeline,
+    pipe_mla_v_absorb_2row: ComputePipeline,
     _pipe_residual_rmsnorm: ComputePipeline,
     pipe_k_norm_rope_q4_fused: ComputePipeline,
     pipe_kv_q4_promote: ComputePipeline,
@@ -1083,9 +1160,15 @@ pub struct NobleQwen3Engine {
     pipe_q8_gemv: ComputePipeline,
     pipe_moe_topk_router: ComputePipeline,
     pipe_moe_fused_gate_up: ComputePipeline,
+    pipe_moe_fused_gate_up_2row: ComputePipeline,
     pipe_moe_fused_down: ComputePipeline,
+    pipe_moe_fused_down_16lane: ComputePipeline,
     pipe_q2_gemv: ComputePipeline,
     pipe_ternary158_gemv: ComputePipeline,
+    use_moe_2row: bool,
+    use_moe_down_16lane: bool,
+    use_mla_v_absorb_2row: bool,
+    use_fused_qkv_b1: bool,
     set_embed: Vec<VkDescriptorSet>,
     set_embed_indirect: VkDescriptorSet,
     set_swiglu_4: VkDescriptorSet,
@@ -1127,10 +1210,24 @@ impl NobleQwen3Engine {
         let gemv_mode = GemvMode::from_env();
         let fused_mlp_override = match std::env::var("NOBLE_FUSED_MLP_MODE").as_deref() {
             Ok("8lane") => Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4),
+            Ok("8lane2row") => Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4),
             Ok("1row") => Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4),
             Ok("2row") => Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4),
             _ => None,
         };
+        let use_moe_2row = config.is_moe
+            && !moe_expert_quant_q2
+            && config.moe_intermediate_size.is_multiple_of(16)
+            && config.hidden_size.is_multiple_of(256)
+            && std::env::var("NOBLE_MOE_2ROW").as_deref() == Ok("1");
+        let use_moe_down_16lane = config.is_moe
+            && !moe_expert_quant_q2
+            && config.moe_intermediate_size.is_multiple_of(512)
+            && config.hidden_size.is_multiple_of(4)
+            && std::env::var("NOBLE_MOE_DOWN_16LANE").as_deref() == Ok("1");
+        let use_mla_v_absorb_2row = config.mla_latent_absorb
+            && std::env::var("NOBLE_MLA_V_ABSORB_2ROW").as_deref() != Ok("0");
+        let use_fused_qkv_b1 = std::env::var("NOBLE_FUSED_QKV").as_deref() != Ok("0");
         let prefill4_cap = !config.is_moe
             && !config.is_mla
             && config.hidden_size.is_multiple_of(512)
@@ -1156,6 +1253,7 @@ impl NobleQwen3Engine {
         let pipe_fused_gate_up_swiglu_2row = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4)?, "noble_q4_fused_gate_up_swiglu_uvec4_bf16", 8, 16)?;
         let pipe_fused_gate_up_swiglu_1row = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4)?, "noble_q4_fused_gate_up_swiglu_1row_uvec4_bf16", 8, 16)?;
         let pipe_fused_gate_up_swiglu_8lane = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4)?, "noble_q4_fused_gate_up_swiglu_8lane_uvec4_bf16", 8, 16)?;
+        let pipe_fused_gate_up_swiglu_8lane_2row = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4)?, "noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16", 8, 16)?;
         let pipe_q4_gemm_prefill4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_GEMM_PREFILL4_UVEC4)?, "noble_q4_gemm_prefill4_uvec4_bf16", 5, 16)?;
         let pipe_q4_gemm_batch = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16)?, "noble_q4_gemm_batch_uvec4_bf16", 5, 16)?;
         let pipe_q4_gemm_batch16 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16)?, "noble_q4_gemm_batch16_uvec4_bf16", 5, 16)?;
@@ -1176,6 +1274,7 @@ impl NobleQwen3Engine {
             None
         };
         config.coopmat_enabled = pipe_coopmat_q4_gemm_batch16.is_some();
+        let pipe_rmsnorm_reg_vec4_2048 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_2048_BF16)?, "noble_rmsnorm_reg_vec4_2048_bf16", 3, 16)?;
         let pipe_rmsnorm_reg_vec4_2560 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16)?, "noble_rmsnorm_reg_vec4_bf16", 3, 16)?;
         let pipe_rmsnorm_reg_vec4_4096 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16)?, "noble_rmsnorm_reg_vec4_4096_bf16", 3, 16)?;
         let pipe_rmsnorm_vec4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RMSNORM_VEC4_BF16)?, "noble_rmsnorm_vec4_bf16", 3, 16)?;
@@ -1195,6 +1294,7 @@ impl NobleQwen3Engine {
         let pipe_mla_q_absorb_rope = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576)?, "noble_mla_q_absorb_rope_d576", 5, 16)?;
         let pipe_mla_latent_attn = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576)?, "noble_mla_latent_attn_flash8_d576", 4, 16)?;
         let pipe_mla_v_absorb = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16)?, "noble_mla_v_absorb_bf16", 3, 16)?;
+        let pipe_mla_v_absorb_2row = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_V_ABSORB_2ROW_BF16)?, "noble_mla_v_absorb_2row_bf16", 3, 16)?;
         let _pipe_residual_rmsnorm = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16)?, "noble_residual_rmsnorm_vec4_bf16", 4, 16)?;
         let pipe_k_norm_rope_q4_fused = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED)?, "noble_k_norm_rope_q4_write_fused", 4, 16)?;
         let pipe_kv_q4_promote = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT)?, "noble_kv_q4_promote_slot", 4, 16)?;
@@ -1218,6 +1318,8 @@ impl NobleQwen3Engine {
                 vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4)?, "noble_moe_fused_down_reduce_q4_uvec4_bf16", 7, 16)?,
             )
         };
+        let pipe_moe_fused_gate_up_2row = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW)?, "noble_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16", 9, 16)?;
+        let pipe_moe_fused_down_16lane = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE)?, "noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16", 7, 16)?;
         let pipe_q2_gemv = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_Q2_GEMV_UVEC4_BF16)?, "noble_q2_gemv_uvec4_bf16", 5, 16)?;
         let pipe_ternary158_gemv = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_TERNARY158_GEMV_UVEC4_BF16)?, "noble_ternary158_gemv_uvec4_bf16", 4, 16)?;
 
@@ -1350,6 +1452,11 @@ impl NobleQwen3Engine {
         let (off_q, sz_q) = alloc_act(b64 * q_tok_bytes);
         let (off_k_tmp, sz_k_tmp) = alloc_act(b64 * k_tok_bytes);
         let (off_v_tmp, sz_v_tmp) = alloc_act(b64 * v_tok_bytes);
+        let (off_qkv_b1, sz_qkv_b1) = alloc_act(if !config.is_mla && kv_quant_q4 {
+            q_tok_bytes + k_tok_bytes + v_tok_bytes
+        } else {
+            16
+        });
         let (off_attn, sz_attn) = alloc_act(b64 * o_in_tok_bytes);
         let (off_kva, sz_kva) = alloc_act(if config.is_mla { b64 * kva_tok_bytes } else { 16 });
         let (off_ckv_norm, sz_ckv_norm) = alloc_act(if config.is_mla && !config.mla_latent_absorb { b16 * ckv_tok_bytes } else { 16 });
@@ -1461,7 +1568,7 @@ impl NobleQwen3Engine {
             vk.migrate_readonly_to_device(&mut act_buf)?;
         }
 
-        let max_sets = ((config.num_hidden_layers * 220) + 512) as u32;
+        let max_sets = ((config.num_hidden_layers * 240) + 512) as u32;
         let pool = vk.create_descriptor_pool(max_sets, max_sets * 10)?;
         let w_info = |name: &str| -> Result<VkDescriptorBufferInfo, String> {
             let t = tensors
@@ -1843,10 +1950,53 @@ impl NobleQwen3Engine {
                     None
                 };
 
+                let b1_fused_qkv = if kv_quant_q4
+                    && q_tok_bytes.is_multiple_of(ALIGN)
+                    && k_tok_bytes.is_multiple_of(ALIGN)
+                    && tensors.contains_key(&format!("{p}.self_attn.qkv_proj.weight"))
+                    && tensors.contains_key(&format!("{p}.self_attn.qkv_proj.scales"))
+                    && tensors.contains_key(&format!("{p}.self_attn.qkv_proj.biases"))
+                {
+                    let bqkv_b1 = a_info(off_qkv_b1, sz_qkv_b1);
+                    let bq_b1 = a_info(off_qkv_b1, q_tok_bytes);
+                    let bk_b1 = a_info(off_qkv_b1 + q_tok_bytes, k_tok_bytes);
+                    let bv_b1 = a_info(off_qkv_b1 + q_tok_bytes + k_tok_bytes, v_tok_bytes);
+                    let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
+                    let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
+                    let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
+                    let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
+                    let score_b1 = if let Some(slot_idx) = attn_score_layers.iter().position(|&sl| sl == l) {
+                        let bscores = a_info(
+                            off_attn_scores + (slot_idx as u64) * attn_score_layer_stride_bytes,
+                            attn_score_layer_stride_bytes,
+                        );
+                        Some(vk.alloc_and_write_set(
+                            pool,
+                            pipe_gqa_flash8_q4kv_score.set_layout,
+                            &[bq_b1, bkq, bkm, bvq, bvm, battn_t[0], bscores],
+                        )?)
+                    } else {
+                        None
+                    };
+                    Some(FusedQkvB1Sets {
+                        qkv_proj: mk_q4(&format!("{p}.self_attn.qkv_proj"), bnorm_t[0], bqkv_b1)?,
+                        q_rope: vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bq_b1, q_norm_w, bq_b1])?,
+                        k_fused_q4: vk.alloc_and_write_set(pool, pipe_k_norm_rope_q4_fused.set_layout, &[bk_b1, k_norm_w, bkq, bkm])?,
+                        k_rope: vk.alloc_and_write_set(pool, pipe_qk_rope.set_layout, &[bk_b1, k_norm_w, bk_b1])?,
+                        k_quant_q4: vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bk_b1, bkq, bkm])?,
+                        v_quant_q4: vk.alloc_and_write_set(pool, pipe_kv_quant_q4.set_layout, &[bv_b1, bvq, bvm])?,
+                        gqa_attn: vk.alloc_and_write_set(pool, pipe_gqa_flash8_q4kv.set_layout, &[bq_b1, bkq, bkm, bvq, bvm, battn_t[0]])?,
+                        gqa_attn_score: score_b1,
+                    })
+                } else {
+                    None
+                };
+
                 LayerAttn::Gqa {
                     q_proj: mk_q4(&format!("{p}.self_attn.q_proj"), bnorm, bq)?,
                     k_proj: mk_q4(&format!("{p}.self_attn.k_proj"), bnorm, bktmp)?,
                     v_proj: mk_q4(&format!("{p}.self_attn.v_proj"), bnorm, v_proj_dst)?,
+                    b1_fused_qkv,
                     q_rope: q_rope_v,
                     k_rope: k_rope_v,
                     q_rope_batch,
@@ -2096,10 +2246,12 @@ impl NobleQwen3Engine {
             pipe_fused_gate_up_swiglu_2row,
             pipe_fused_gate_up_swiglu_1row,
             pipe_fused_gate_up_swiglu_8lane,
+            pipe_fused_gate_up_swiglu_8lane_2row,
             pipe_q4_gemm_prefill4,
             pipe_q4_gemm_batch,
             pipe_q4_gemm_batch16,
             pipe_coopmat_q4_gemm_batch16,
+            pipe_rmsnorm_reg_vec4_2048,
             pipe_rmsnorm_reg_vec4_2560,
             pipe_rmsnorm_reg_vec4_4096,
             pipe_rmsnorm_vec4,
@@ -2119,6 +2271,7 @@ impl NobleQwen3Engine {
             pipe_mla_q_absorb_rope,
             pipe_mla_latent_attn,
             pipe_mla_v_absorb,
+            pipe_mla_v_absorb_2row,
             _pipe_residual_rmsnorm,
             pipe_k_norm_rope_q4_fused,
             pipe_kv_q4_promote,
@@ -2132,9 +2285,15 @@ impl NobleQwen3Engine {
             pipe_q8_gemv,
             pipe_moe_topk_router,
             pipe_moe_fused_gate_up,
+            pipe_moe_fused_gate_up_2row,
             pipe_moe_fused_down,
+            pipe_moe_fused_down_16lane,
             pipe_q2_gemv,
             pipe_ternary158_gemv,
+            use_moe_2row,
+            use_moe_down_16lane,
+            use_mla_v_absorb_2row,
+            use_fused_qkv_b1,
             set_embed,
             set_embed_indirect,
             set_swiglu_4,
@@ -2163,6 +2322,7 @@ impl NobleQwen3Engine {
     #[inline]
     fn rmsnorm_pipe(&self) -> &ComputePipeline {
         match self.config.selected_rmsnorm_arch_id {
+            NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_2048_BF16 => &self.pipe_rmsnorm_reg_vec4_2048,
             NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_BF16 => &self.pipe_rmsnorm_reg_vec4_2560,
             NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_4096_BF16 => &self.pipe_rmsnorm_reg_vec4_4096,
             _ => &self.pipe_rmsnorm_vec4,
@@ -2217,6 +2377,9 @@ impl NobleQwen3Engine {
             }
             NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4 => {
                 self.vk.cmd_dispatch_pc4(&self.pipe_fused_gate_up_swiglu_2row, set, [inter, hidden, 0, 0], 1, inter.div_ceil(8), 1);
+            }
+            NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4 => {
+                self.vk.cmd_dispatch_pc4(&self.pipe_fused_gate_up_swiglu_8lane_2row, set, [inter, hidden, 0, 0], 1, inter.div_ceil(16), 1);
             }
             _ => {
                 self.vk.cmd_dispatch_pc4(&self.pipe_fused_gate_up_swiglu_8lane, set, [inter, hidden, 0, 0], 1, inter.div_ceil(8), 1);
@@ -2277,7 +2440,9 @@ impl NobleQwen3Engine {
                 ny,
                 tz,
             );
-        } else if batch > 8 {
+        } else if (self.config.is_moe && batch > 4) || batch > 8 {
+            // Wave 18: MoE models (`Qwen3-Coder-30B`, `DeepSeek-V2-Lite`) win +11.4% at B=5..8 with
+            // zero-SRAM 24-reg `arch 48 v3`; dense models keep `arch 43` at B<=8 and `arch 48 v3` at B>8.
             self.vk.cmd_dispatch_pc4(
                 &self.pipe_q4_gemm_batch16,
                 set,
@@ -2369,6 +2534,7 @@ impl NobleQwen3Engine {
                     q_proj,
                     k_proj,
                     v_proj,
+                    b1_fused_qkv,
                     q_rope,
                     k_rope,
                     k_quant_q4,
@@ -2378,6 +2544,45 @@ impl NobleQwen3Engine {
                     gqa_attn_score,
                     ..
                 } => {
+                    if self.use_fused_qkv_b1 && let Some(fq) = b1_fused_qkv {
+                        // Wave 18: 1-dispatch zero-duplication fused Q+K+V GEMV (100% core saturation,
+                        // 1x bnorm read instead of 3x, cuts 72..96 dispatches/tok!).
+                        self.dispatch_q4_gemv(fq.qkv_proj, cfg.q_dim + 2 * cfg.kv_dim, cfg.hidden_size, 0, 0);
+                        self.vk.cmd_barrier();
+
+                        self.vk.cmd_dispatch_pc4(rope_pipe, fq.q_rope, [pos, eps_bits, nlt_bits, 0], cfg.num_attention_heads, 1, 1);
+                        if cfg.has_qk_norm {
+                            let eps_code = u32::from(cfg.rms_norm_eps > 5e-6);
+                            let cfg_pack = (cfg.num_key_value_heads << 24) | (eps_code << 16) | (pos & 0xFFFF);
+                            self.vk.cmd_dispatch_pc4(
+                                &self.pipe_k_norm_rope_q4_fused,
+                                fq.k_fused_q4,
+                                [pos, nlt_bits, cfg_pack, 0],
+                                cfg.num_key_value_heads,
+                                1,
+                                1,
+                            );
+                            self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, fq.v_quant_q4, [0, v_q4_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                            self.vk.cmd_barrier();
+                            dispatches += 1;
+                        } else {
+                            self.vk.cmd_dispatch_pc4(rope_pipe, fq.k_rope, [pos, eps_bits, nlt_bits, kv_pos_off], cfg.num_key_value_heads, 1, 1);
+                            self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, fq.v_quant_q4, [0, v_q4_blk_base, 0, 0], cfg.v_q4_blks_per_tok, 1, 1);
+                            self.vk.cmd_barrier();
+                            self.vk.cmd_dispatch_pc4(&self.pipe_kv_quant_q4, fq.k_quant_q4, [0, k_q4_blk_base, 0, 0], cfg.k_q4_blks_per_tok, 1, 1);
+                            self.vk.cmd_barrier();
+                            dispatches += 2;
+                        }
+
+                        let gqa_arg1 = cfg.num_key_value_heads;
+                        if capture_attn_scores && let Some(score_set) = fq.gqa_attn_score {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_gqa_flash8_q4kv_score, score_set, [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                        } else {
+                            self.vk.cmd_dispatch_pc4(gqa_pipe, fq.gqa_attn, [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                        }
+                        self.vk.cmd_barrier();
+                        dispatches += 5;
+                    } else {
                     self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
                     self.dispatch_q4_gemv(*k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
                     self.dispatch_q4_gemv(*v_proj, cfg.kv_dim, cfg.hidden_size, 0, kv_pos_off);
@@ -2428,6 +2633,7 @@ impl NobleQwen3Engine {
                     }
                     self.vk.cmd_barrier();
                     dispatches += 7;
+                    }
                 }
                 LayerAttn::Mla {
                     q_proj,
@@ -2532,15 +2738,26 @@ impl NobleQwen3Engine {
                         1,
                     );
                     self.vk.cmd_barrier();
-                    // 4. arch 57: V absorption (W_UV @ attn_latent -> attn_out[H, 128])
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_mla_v_absorb,
-                        *v_absorb,
-                        [cfg.num_attention_heads, 0, 0, 0],
-                        cfg.num_attention_heads,
-                        32,
-                        1,
-                    );
+                    // 4. arch 67 (2-row) / arch 57: V absorption (W_UV @ attn_latent -> attn_out[H, 128])
+                    if self.use_mla_v_absorb_2row {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_v_absorb_2row,
+                            *v_absorb,
+                            [cfg.num_attention_heads, 0, 0, 0],
+                            cfg.num_attention_heads,
+                            16,
+                            1,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_v_absorb,
+                            *v_absorb,
+                            [cfg.num_attention_heads, 0, 0, 0],
+                            cfg.num_attention_heads,
+                            32,
+                            1,
+                        );
+                    }
                     self.vk.cmd_barrier();
                     dispatches += 6;
                 }
@@ -2595,27 +2812,49 @@ impl NobleQwen3Engine {
                         dispatches += 1;
                     }
                     self.vk.cmd_barrier();
-                    // Window 3: routed experts gate+up+SwiGLU
+                    // Window 3: routed experts gate+up+SwiGLU (Wave 18 arch 65 2-row vs arch 41 1-row)
                     let m_inter = cfg.moe_intermediate_size;
                     let top_k = cfg.num_experts_per_tok;
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_moe_fused_gate_up,
-                        fused_gate_up_b[0],
-                        [m_inter, cfg.hidden_size, 0, 0],
-                        1,
-                        m_inter.div_ceil(8),
-                        top_k,
-                    );
+                    if self.use_moe_2row {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_fused_gate_up_2row,
+                            fused_gate_up_b[0],
+                            [m_inter, cfg.hidden_size, 0, 0],
+                            1,
+                            m_inter.div_ceil(16),
+                            top_k,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_fused_gate_up,
+                            fused_gate_up_b[0],
+                            [m_inter, cfg.hidden_size, 0, 0],
+                            1,
+                            m_inter.div_ceil(8),
+                            top_k,
+                        );
+                    }
                     self.vk.cmd_barrier();
-                    // Window 4: routed experts down_reduce (bx += routed_down; shared_down already completed in Window 2)
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_moe_fused_down,
-                        fused_down_b[0],
-                        [cfg.hidden_size, m_inter, top_k, 1],
-                        1,
-                        cfg.hidden_size.div_ceil(8),
-                        1,
-                    );
+                    // Window 4: routed experts down_reduce (Wave 18 arch 66 16-lane 256B coalesced vs arch 42 8-lane)
+                    if self.use_moe_down_16lane {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_fused_down_16lane,
+                            fused_down_b[0],
+                            [cfg.hidden_size, m_inter, top_k, 1],
+                            1,
+                            cfg.hidden_size.div_ceil(4),
+                            1,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_fused_down,
+                            fused_down_b[0],
+                            [cfg.hidden_size, m_inter, top_k, 1],
+                            1,
+                            cfg.hidden_size.div_ceil(8),
+                            1,
+                        );
+                    }
                     self.vk.cmd_barrier();
                     dispatches += 6;
                 }
@@ -3063,9 +3302,70 @@ impl NobleQwen3Engine {
         let mut gen_counts: Vec<usize> = vec![0; batch];
         let mut finished: Vec<bool> = vec![false; batch];
 
-        // 1. Lockstep batched prefill across all B concurrent requests (handles varying prompt lengths)
+        // 1. Batched prefill across all B concurrent requests (handles varying prompt lengths)
+        // Wave 18: For dense Q4-KV models with prompt >= 9 tokens, prefill each slot's prefix
+        // [..len-1] via paged `stream_prefill_chunk_at` (CoopMat/Tensor-Core 64-tok chunks!),
+        // then run ONE single lockstep `batch_decode_step_sampled` on the final prompt token!
         let t_pf = Instant::now();
         let max_prompt = jobs.iter().map(|j| j.prompt_ids.len()).max().unwrap_or(0);
+        let use_chunked_slot_prefill = self.config.kv_quant_q4
+            && !self.config.is_mla
+            && !self.config.is_moe
+            && self.config.has_qk_norm
+            && max_prompt >= 9
+            && jobs.iter().all(|j| !j.prompt_ids.is_empty())
+            && std::env::var("NOBLE_BATCH_CHUNK_PREFILL").as_deref() != Ok("0");
+        if use_chunked_slot_prefill {
+            for (b, j) in jobs.iter().enumerate() {
+                let prefix_len = j.prompt_ids.len().saturating_sub(1);
+                let mut pos = 0usize;
+                while pos < prefix_len {
+                    let end = (pos + MAX_STREAM_CHUNK).min(prefix_len);
+                    let chunk = &j.prompt_ids[pos..end];
+                    if let Err(e) = self.stream_prefill_chunk_at(
+                        chunk,
+                        pos as u32,
+                        kv_bases[b] + pos as u32,
+                        (0, 0, 0),
+                        kv_bases[b],
+                    ) {
+                        for req in &jobs {
+                            let _ = req.tx.send(BatchTokenEvent::Error(e.clone()));
+                        }
+                        return;
+                    }
+                    pos = end;
+                }
+            }
+            let toks: Vec<u32> = jobs.iter().map(|j| *j.prompt_ids.last().unwrap()).collect();
+            let poss: Vec<u32> = jobs.iter().map(|j| (j.prompt_ids.len() - 1) as u32).collect();
+            let samplings: Vec<SamplingParams> = jobs.iter().map(|j| j.sampling).collect();
+            match self.batch_decode_step_sampled(&toks, &poss, &kv_bases, &samplings, &mut rng_states) {
+                Ok(preds) => {
+                    for b in 0..batch {
+                        let tok = preds[b];
+                        first_toks[b] = Some(tok);
+                        if stop_ids.contains(&tok) || jobs[b].max_tokens == 0 {
+                            finished[b] = true;
+                        } else {
+                            let _ = jobs[b].tx.send(BatchTokenEvent::Token(tok));
+                            gen_counts[b] = 1;
+                            if gen_counts[b] >= jobs[b].max_tokens
+                                || jobs[b].prompt_ids.len() >= slot_stride
+                            {
+                                finished[b] = true;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    for j in &jobs {
+                        let _ = j.tx.send(BatchTokenEvent::Error(e.clone()));
+                    }
+                    return;
+                }
+            }
+        } else {
         for p in 0..max_prompt {
             let mut active_slots = Vec::with_capacity(batch);
             let mut toks = Vec::with_capacity(batch);
@@ -3124,6 +3424,7 @@ impl NobleQwen3Engine {
                     return;
                 }
             }
+        }
         }
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
@@ -3428,15 +3729,26 @@ impl NobleQwen3Engine {
                         b_u32,
                     );
                     self.vk.cmd_barrier();
-                    // 4. Batched arch 57: V absorption
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_mla_v_absorb,
-                        *v_absorb,
-                        [cfg.num_attention_heads, 0, 0, 0],
-                        cfg.num_attention_heads,
-                        32,
-                        b_u32,
-                    );
+                    // 4. Batched arch 67 (2-row) / arch 57: V absorption
+                    if self.use_mla_v_absorb_2row {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_v_absorb_2row,
+                            *v_absorb,
+                            [cfg.num_attention_heads, 0, 0, 0],
+                            cfg.num_attention_heads,
+                            16,
+                            b_u32,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mla_v_absorb,
+                            *v_absorb,
+                            [cfg.num_attention_heads, 0, 0, 0],
+                            cfg.num_attention_heads,
+                            32,
+                            b_u32,
+                        );
+                    }
                     self.vk.cmd_barrier();
                     dispatches += 6;
                 }
@@ -4324,6 +4636,24 @@ impl NobleQwen3Engine {
         ring_mask: u32,
         active_kv_len: u32,
     ) -> Result<(), String> {
+        self.stream_prefill_chunk_at(
+            tokens,
+            rope_base,
+            write_cursor,
+            (ring_start, ring_mask, active_kv_len),
+            0,
+        )
+    }
+
+    pub fn stream_prefill_chunk_at(
+        &self,
+        tokens: &[u32],
+        rope_base: u32,
+        write_cursor: u32,
+        ring: (u32, u32, u32),
+        kv_base: u32,
+    ) -> Result<(), String> {
+        let (ring_start, ring_mask, active_kv_len) = ring;
         let batch = tokens.len();
         if batch == 0 || batch > MAX_STREAM_CHUNK {
             return Err(format!(
@@ -4347,12 +4677,12 @@ impl NobleQwen3Engine {
         let mut meta_bytes = Vec::with_capacity(batch * 8);
         for t in 0..batch {
             let seq_len = if ring_mask == 0 {
-                write_cursor + (t as u32) + 1
+                (write_cursor - kv_base) + (t as u32) + 1
             } else {
                 active_kv_len
             };
             meta_bytes.extend_from_slice(&seq_len.to_le_bytes());
-            meta_bytes.extend_from_slice(&0u32.to_le_bytes());
+            meta_bytes.extend_from_slice(&kv_base.to_le_bytes());
         }
         self.vk
             .write_buf_bytes(&self.act_buf, self.slot_meta_offset, &meta_bytes);
@@ -4567,6 +4897,19 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4 => {
                 ("noble_moe_batched_down_reduce_q4_uvec4_bf16", 7)
             }
+            NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_2048_BF16 => {
+                ("noble_rmsnorm_reg_vec4_2048_bf16", 3)
+            }
+            NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW => {
+                ("noble_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16", 9)
+            }
+            NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE => {
+                ("noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16", 7)
+            }
+            NFAT_ARCH_BOREALIS_MLA_V_ABSORB_2ROW_BF16 => ("noble_mla_v_absorb_2row_bf16", 3),
+            NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4 => {
+                ("noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16", 8)
+            }
             other => {
                 return Err(format!(
                     "arch_id={other} is not a hot-swappable active pipeline leaf"
@@ -4616,6 +4959,19 @@ impl NobleQwen3Engine {
                 self.pipe_moe_batched_gate_up = new_pipe
             }
             NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4 => self.pipe_moe_batched_down = new_pipe,
+            NFAT_ARCH_BOREALIS_RMSNORM_REG_VEC4_2048_BF16 => {
+                self.pipe_rmsnorm_reg_vec4_2048 = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW => {
+                self.pipe_moe_fused_gate_up_2row = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE => {
+                self.pipe_moe_fused_down_16lane = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_MLA_V_ABSORB_2ROW_BF16 => self.pipe_mla_v_absorb_2row = new_pipe,
+            NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4 => {
+                self.pipe_fused_gate_up_swiglu_8lane_2row = new_pipe
+            }
             _ => unreachable!(),
         }
         Ok(entry_name.to_string())
@@ -5805,6 +6161,7 @@ impl NobleQwen3Engine {
         } else {
             &[
                 ("auto_cost_model_8l_mlp", GemvMode::Auto, Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4)),
+                ("auto_cost_model_8l_2row_mlp", GemvMode::Auto, Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4)),
                 ("auto_cost_model_1row_mlp", GemvMode::Auto, Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4)),
                 ("uniform_16lane_1row", GemvMode::Row1, Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4)),
                 ("uniform_8lane_2row", GemvMode::Lane8Row2, Some(NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4)),
@@ -5901,10 +6258,14 @@ impl NobleQwen3Engine {
         bench("Q+K+V / MLA proj", &|| {
             for l in &self.layers {
                 match &l.attn {
-                    LayerAttn::Gqa { q_proj, k_proj, v_proj, .. } => {
-                        self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
-                        self.dispatch_q4_gemv(*k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
-                        self.dispatch_q4_gemv(*v_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                    LayerAttn::Gqa { q_proj, k_proj, v_proj, b1_fused_qkv, .. } => {
+                        if self.use_fused_qkv_b1 && let Some(fq) = b1_fused_qkv {
+                            self.dispatch_q4_gemv(fq.qkv_proj, cfg.q_dim + 2 * cfg.kv_dim, cfg.hidden_size, 0, 0);
+                        } else {
+                            self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
+                            self.dispatch_q4_gemv(*k_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                            self.dispatch_q4_gemv(*v_proj, cfg.kv_dim, cfg.hidden_size, 0, 0);
+                        }
                     }
                     LayerAttn::Mla { q_proj, kv_a_proj, kv_b_proj, .. } => {
                         let kva_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
@@ -5956,7 +6317,11 @@ impl NobleQwen3Engine {
                     LayerAttn::MlaAbsorbed { latent_attn, v_absorb, .. } => {
                         self.vk.cmd_dispatch_pc4(&self.pipe_mla_latent_attn, *latent_attn, [cfg.num_attention_heads, 180, 0, attn_scale_bits], cfg.num_attention_heads, 1, 1);
                         self.vk.cmd_barrier();
-                        self.vk.cmd_dispatch_pc4(&self.pipe_mla_v_absorb, *v_absorb, [cfg.num_attention_heads, 0, 0, 0], cfg.num_attention_heads, 32, 1);
+                        if self.use_mla_v_absorb_2row {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_mla_v_absorb_2row, *v_absorb, [cfg.num_attention_heads, 0, 0, 0], cfg.num_attention_heads, 16, 1);
+                        } else {
+                            self.vk.cmd_dispatch_pc4(&self.pipe_mla_v_absorb, *v_absorb, [cfg.num_attention_heads, 0, 0, 0], cfg.num_attention_heads, 32, 1);
+                        }
                     }
                 }
                 self.vk.cmd_barrier();

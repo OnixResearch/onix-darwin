@@ -1846,10 +1846,12 @@ impl VulkanContext {
 
     pub fn cmd_barrier(&self) {
         if let GpuBackend::Vulkan(ref vk) = self.backend {
+            static COMPUTE_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let compute_only = *COMPUTE_ONLY
+                .get_or_init(|| std::env::var("NOBLE_BARRIER_COMPUTE_ONLY").as_deref() == Ok("1"));
             // Apple M2 Ultra (G14D dual-die UltraFusion) Borealis coherency invariant:
             // `VK_ACCESS_MEMORY_WRITE_BIT -> VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT`
-            // with `ALL_COMMANDS_BIT` guarantees cross-die L2/SLC visibility between high-occupancy
-            // batched compute dispatches (fixing non-deterministic races under `stream_prefill_chunk`).
+            // guarantees cross-die L2/SLC visibility between high-occupancy batched compute dispatches.
             let bar = VkMemoryBarrier {
                 s_type: 46,
                 p_next: ptr::null(),
@@ -1859,11 +1861,16 @@ impl VulkanContext {
                     | VK_ACCESS_SHADER_READ_BIT
                     | VK_ACCESS_SHADER_WRITE_BIT,
             };
+            let stage = if compute_only {
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            } else {
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+            };
             unsafe {
                 (vk.fns.cmd_pipeline_barrier)(
                     vk.cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    stage,
+                    stage,
                     0,
                     1,
                     &bar,
