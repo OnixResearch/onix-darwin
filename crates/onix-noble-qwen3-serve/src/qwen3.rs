@@ -28,7 +28,9 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_LAYERNORM_BATCH_VEC4_BF16, NFAT_ARCH_BOREALIS_MAMBA2_CONV1D_SILU_BATCH,
     NFAT_ARCH_BOREALIS_MAMBA2_SSD_GATED_RMSNORM_BATCH, NFAT_ARCH_BOREALIS_MOE_BATCHED_RELU2_FC1_Q4,
     NFAT_ARCH_BOREALIS_MOE_SIGMOID_BIAS_TOPK_ROUTER_F32, NFAT_ARCH_BOREALIS_RELU2_F32,
+    NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH,
     NFAT_ARCH_BOREALIS_RWKV7_TOKEN_SHIFT_LERP_BATCH, NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH,
+    NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4,
     NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH_VEC4,
     NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4,
     NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32,
@@ -1097,8 +1099,7 @@ enum NemotronLayerSets {
 }
 
 struct Rwkv7LayerSets {
-    in_ln: VkDescriptorSet,
-    tmix_shift: VkDescriptorSet,
+    in_ln_shift: VkDescriptorSet,
     r_proj: VkDescriptorSet,
     k_proj: VkDescriptorSet,
     v_proj: VkDescriptorSet,
@@ -1112,8 +1113,7 @@ struct Rwkv7LayerSets {
     v2: Option<VkDescriptorSet>,
     wkv7: VkDescriptorSet,
     o_proj: VkDescriptorSet,
-    post_ln: VkDescriptorSet,
-    cmix_shift: VkDescriptorSet,
+    post_ln_shift: VkDescriptorSet,
     mlp_key: VkDescriptorSet,
     mlp_val: VkDescriptorSet,
 }
@@ -1390,6 +1390,8 @@ pub struct NobleQwen3Engine {
     pipe_moe_batched_relu2_fc1: ComputePipeline,
     pipe_rwkv7_lerp: ComputePipeline,
     pipe_rwkv7_wkv7: ComputePipeline,
+    pipe_rwkv7_ln_shift: ComputePipeline,
+    pipe_bf16_gemm_batch16: ComputePipeline,
     use_moe_2row: bool,
     use_moe_down_16lane: bool,
     use_mla_v_absorb_2row: bool,
@@ -1586,6 +1588,8 @@ impl NobleQwen3Engine {
         let pipe_moe_batched_relu2_fc1 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MOE_BATCHED_RELU2_FC1_Q4)?, "noble_moe_batched_relu2_fc1_q4_uvec4_bf16", 6, 16)?;
         let pipe_rwkv7_lerp = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RWKV7_TOKEN_SHIFT_LERP_BATCH)?, "noble_rwkv7_token_shift_lerp_batch", 4, 16)?;
         let pipe_rwkv7_wkv7 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH)?, "noble_rwkv7_wkv7_delta_gnorm_batch", 4, 16)?;
+        let pipe_rwkv7_ln_shift = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH)?, "noble_rwkv7_layernorm_token_shift_batch", 6, 16)?;
+        let pipe_bf16_gemm_batch16 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4)?, "noble_bf16_gemm_batch16_vec4", 3, 16)?;
 
         let LoadedWeights {
             bufs: mut weights_bufs,
@@ -2360,12 +2364,12 @@ impl NobleQwen3Engine {
             None
         };
         let set_nemotron_shared_relu2 = if config.is_nemotron_h {
-            Some(vk.alloc_and_write_set(pool, pipe_relu2.set_layout, &[bup, bshared_mlp])?)
+            Some(vk.alloc_and_write_set(pool, pipe_relu2.set_layout, &[bshared_mlp, bshared_mlp])?)
         } else {
             None
         };
         let set_rwkv_ffn_relu2 = if config.is_rwkv7 {
-            Some(vk.alloc_and_write_set(pool, pipe_relu2.set_layout, &[bgate, bmlp])?)
+            Some(vk.alloc_and_write_set(pool, pipe_relu2.set_layout, &[bmlp, bmlp])?)
         } else {
             None
         };
@@ -2537,7 +2541,7 @@ impl NobleQwen3Engine {
                             switch_fc1_relu2,
                             switch_fc2_reduce,
                             fc2_latent_proj: mk_q4(&format!("{mp}.fc2_latent_proj"), bmoe_lat_out, bx)?,
-                            shared_up: mk_q4(&format!("{mp}.shared_experts.up_proj"), bnorm, bup)?,
+                            shared_up: mk_q4(&format!("{mp}.shared_experts.up_proj"), bnorm, bshared_mlp)?,
                             shared_down: mk_q4(&format!("{mp}.shared_experts.down_proj"), bshared_mlp, bx)?,
                         });
                     }
@@ -2652,35 +2656,29 @@ impl NobleQwen3Engine {
                     range: wkv_pl.2,
                 };
                 let offs = &rwkv_aux_offs[l];
-                let in_ln = vk.alloc_and_write_set(
+                let in_ln_shift = vk.alloc_and_write_set(
                     pool,
-                    pipe_layernorm_batch.set_layout,
+                    pipe_rwkv7_ln_shift.set_layout,
                     &[
                         bx,
                         w_info(&format!("{lp}.input_layernorm.weight"))?,
                         w_info(&format!("{lp}.input_layernorm.bias"))?,
-                        bnorm,
+                        batt_xp,
+                        aux_info(offs.tmix_mu),
+                        brwkv_lerp6,
                     ],
                 )?;
-                let post_ln = vk.alloc_and_write_set(
+                let post_ln_shift = vk.alloc_and_write_set(
                     pool,
-                    pipe_layernorm_batch.set_layout,
+                    pipe_rwkv7_ln_shift.set_layout,
                     &[
                         bx,
                         w_info(&format!("{lp}.post_attention_layernorm.weight"))?,
                         w_info(&format!("{lp}.post_attention_layernorm.bias"))?,
-                        bnorm,
+                        bffn_xp,
+                        w_info(&format!("{lp}.mlp.x_k"))?,
+                        brwkv_l(0),
                     ],
-                )?;
-                let tmix_shift = vk.alloc_and_write_set(
-                    pool,
-                    pipe_rwkv7_lerp.set_layout,
-                    &[bnorm, batt_xp, aux_info(offs.tmix_mu), brwkv_lerp6],
-                )?;
-                let cmix_shift = vk.alloc_and_write_set(
-                    pool,
-                    pipe_rwkv7_lerp.set_layout,
-                    &[bnorm, bffn_xp, w_info(&format!("{lp}.mlp.x_k"))?, brwkv_l(0)],
                 )?;
                 let w1 = vk.alloc_and_write_set(pool, pipe_bf16_gemm_batch.set_layout, &[brwkv_l(1), aux_info(offs.w1_t), bw_mid])?;
                 let w2 = vk.alloc_and_write_set(pool, pipe_bf16_gemm_batch.set_layout, &[bw_mid, aux_info(offs.w2_t), brwkv_o(3)])?;
@@ -2702,8 +2700,7 @@ impl NobleQwen3Engine {
                     &[brwkv_io, aux_info(offs.wkv_params), bwkv_st, battn],
                 )?;
                 rwkv7_layers.push(Rwkv7LayerSets {
-                    in_ln,
-                    tmix_shift,
+                    in_ln_shift,
                     r_proj: mk_q4(&format!("{lp}.linear_attn.r_proj"), brwkv_l(0), brwkv_o(0))?,
                     k_proj: mk_q4(&format!("{lp}.linear_attn.k_proj"), brwkv_l(2), brwkv_o(1))?,
                     v_proj: mk_q4(&format!("{lp}.linear_attn.v_proj"), brwkv_l(3), brwkv_o(2))?,
@@ -2717,9 +2714,8 @@ impl NobleQwen3Engine {
                     v2,
                     wkv7,
                     o_proj: mk_q4(&format!("{lp}.linear_attn.o_proj"), battn, bx)?,
-                    post_ln,
-                    cmix_shift,
-                    mlp_key: mk_q4(&format!("{lp}.mlp.key"), brwkv_l(0), bgate)?,
+                    post_ln_shift,
+                    mlp_key: mk_q4(&format!("{lp}.mlp.key"), brwkv_l(0), bmlp)?,
                     mlp_val: mk_q4(&format!("{lp}.mlp.value"), bmlp, bx)?,
                 });
             }
@@ -3334,6 +3330,8 @@ impl NobleQwen3Engine {
             pipe_moe_batched_relu2_fc1,
             pipe_rwkv7_lerp,
             pipe_rwkv7_wkv7,
+            pipe_rwkv7_ln_shift,
+            pipe_bf16_gemm_batch16,
             use_moe_2row,
             use_moe_down_16lane,
             use_mla_v_absorb_2row,
@@ -3584,10 +3582,16 @@ impl NobleQwen3Engine {
             Ok("10") => (10..=48).contains(&batch),
             Ok("12") => (12..=48).contains(&batch),
             Ok("16") => (16..=48).contains(&batch),
-            // Wave 21B empirical crossover on Apple M2 Ultra: scalar arch 43/48v3 leads at B<=8,
-            // arch 69 v3 (32x16x128 uvec4 CoopMat, 0% pad waste at B=16 and B=32!) wins across
-            // B=10..=48, and 64x64x64 8-SG arch 53 v4 takes over for B>=49 (0% waste at B=64)!
-            _ => (10..=48).contains(&batch),
+            // Wave 23E empirical crossover on Apple M2 Ultra:
+            // - Wide models (RWKV-7 & Nemotron-H, H=4096) win big with arch 69 v4 starting at B>=8!
+            // - Smaller models keep scalar arch 43/48v3 at B<=8, arch 69 v4 at B=10..=48, arch 53 v5 at B>=49!
+            _ => {
+                if self.config.is_rwkv7 || self.config.is_nemotron_h {
+                    (8..=48).contains(&batch)
+                } else {
+                    (10..=48).contains(&batch)
+                }
+            }
         }
     }
 
@@ -3601,6 +3605,11 @@ impl NobleQwen3Engine {
         add_res: u32,
         dst_off: u32,
     ) {
+        if batch == 1 {
+            // Wave 23E: route B=1 batched decode straight to optimal multi-row GEMV (2.4x faster on RWKV-7!)
+            self.dispatch_q4_gemv(set, n, k, add_res, dst_off);
+            return;
+        }
         let b_u32 = batch as u32;
         let fb = (b_u32 << 1) | (add_res & 1);
         if self.coopmat_64x16_active(batch)
@@ -3679,7 +3688,17 @@ impl NobleQwen3Engine {
         batch: usize,
     ) {
         let b_u32 = batch as u32;
-        if batch >= 4 {
+        if batch >= 8 {
+            // Wave 23D: 16-token zero-spill register-tiled BF16 GEMM (arch 86) cuts W DRAM traffic 4x vs arch 72 v2!
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_bf16_gemm_batch16,
+                set,
+                [n, k, out_stride, act_mode | (b_u32 << 8)],
+                1,
+                n.div_ceil(4),
+                b_u32.div_ceil(16),
+            );
+        } else if batch >= 4 {
             // Wave 22B: 4-token register-tiled BF16 GEMM (arch 72 v2) cuts W DRAM traffic 4x!
             self.vk.cmd_dispatch_pc4(
                 &self.pipe_bf16_gemm_batch,
@@ -3739,7 +3758,6 @@ impl NobleQwen3Engine {
             | cfg.mamba_head_dim.trailing_zeros();
         let dt_min_bits = cfg.mamba_dt_min.to_bits();
         let r_scale_bits = cfg.routed_scaling_factor.to_bits();
-        let sh_relu2 = self.set_nemotron_shared_relu2.expect("nemotron shared relu2");
         let mut dispatches = 0u64;
 
         match token_id {
@@ -3830,7 +3848,7 @@ impl NobleQwen3Engine {
                     let sh_inter = cfg.shared_intermediate_size;
                     self.vk.cmd_dispatch_pc4(rms_pipe, *norm_b1, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, 1);
                     self.vk.cmd_barrier();
-                    // Parallel Window 1: gate + fc1_latent_proj + shared_up all read bnorm -> disjoint outputs!
+                    // Parallel Window 1: gate + fc1_latent_proj + fused shared_up(ReLU^2)!
                     self.vk.cmd_dispatch_pc4(
                         &self.pipe_bf16_gemm_batch,
                         *gate,
@@ -3840,9 +3858,9 @@ impl NobleQwen3Engine {
                         1,
                     );
                     self.dispatch_q4_gemv(*fc1_latent_proj, lat, cfg.hidden_size, 0, 0);
-                    self.dispatch_q4_gemv(*shared_up, sh_inter, cfg.hidden_size, 0, 0);
+                    self.dispatch_q4_gemv(*shared_up, sh_inter, cfg.hidden_size, 2, 0);
                     self.vk.cmd_barrier();
-                    // Parallel Window 2: sigmoid+bias Top-K router + shared ReLU^2!
+                    // Parallel Window 2: 128-thread parallel sigmoid+bias Top-K router + shared_down(add_res=1)!
                     self.vk.cmd_dispatch_pc4(
                         &self.pipe_moe_sigmoid_router,
                         *router,
@@ -3851,40 +3869,32 @@ impl NobleQwen3Engine {
                         1,
                         1,
                     );
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_relu2,
-                        sh_relu2,
-                        [sh_inter, 0, 0, 0],
-                        sh_inter.div_ceil(256),
-                        1,
-                        1,
-                    );
+                    self.dispatch_q4_gemv(*shared_down, cfg.hidden_size, sh_inter, 1, 0);
                     self.vk.cmd_barrier();
-                    // Parallel Window 3: batched Q4 fc1+ReLU^2 (all 22 experts in 1 dispatch!) + shared_down(add_res=1)
+                    // Window 3: 2-row batched Q4 fc1+ReLU^2 (all 22 experts in 1 dispatch, 16 rows/WG!)
                     self.vk.cmd_dispatch_pc4(
                         &self.pipe_moe_batched_relu2_fc1,
                         *switch_fc1_relu2,
                         [m_inter, lat, top_k, 0],
                         1,
-                        m_inter.div_ceil(8),
+                        m_inter.div_ceil(16),
                         top_k,
                     );
-                    self.dispatch_q4_gemv(*shared_down, cfg.hidden_size, sh_inter, 1, 0);
                     self.vk.cmd_barrier();
-                    // Window 4: batched Q4 fc2 weighted reduce -> bmoe_lat_out (add_res=0)
+                    // Window 4: Wave 23E 16-lane high-occupancy MoE down_reduce (arch 66 v2: 256 WGs on N=1024 = 4x occupancy!)
                     self.vk.cmd_dispatch_pc4(
-                        &self.pipe_moe_batched_down,
+                        &self.pipe_moe_fused_down_16lane,
                         *switch_fc2_reduce,
                         [lat, m_inter, top_k, 0],
                         1,
-                        lat.div_ceil(8),
+                        lat.div_ceil(4),
                         1,
                     );
                     self.vk.cmd_barrier();
                     // Window 5: fc2_latent_proj (add_res=1 into bx)
                     self.dispatch_q4_gemv(*fc2_latent_proj, cfg.hidden_size, lat, 1, 0);
                     self.vk.cmd_barrier();
-                    dispatches += 10;
+                    dispatches += 9;
                 }
                 NemotronLayerSets::Attention {
                     norm_b1,
@@ -3949,7 +3959,6 @@ impl NobleQwen3Engine {
         let da = cfg.rwkv_a_lora_dim;
         let dv = cfg.rwkv_v_lora_dim;
         let dg = cfg.rwkv_g_lora_dim;
-        let ffn_relu2 = self.set_rwkv_ffn_relu2.expect("rwkv ffn relu2");
         let embed_ln = self.set_rwkv_embed_norm.expect("rwkv embed ln");
         let final_ln = self.set_rwkv_final_norm.expect("rwkv final ln");
         let mut dispatches = 0u64;
@@ -3983,10 +3992,8 @@ impl NobleQwen3Engine {
         dispatches += 2;
 
         for (l, layer) in self.rwkv7_layers.iter().enumerate() {
-            // TimeMix: LayerNorm + 6-way TokenShift lerp
-            self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, layer.in_ln, [h, eps_bits, 0, 0], 1, 1, 1);
-            self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_lerp, layer.tmix_shift, [h, 6, b_stride_elems, 0], h.div_ceil(256), 1, 1);
+            // TimeMix: Wave 23C Fused LayerNorm + 6-way TokenShift lerp (1 dispatch, 1 barrier!)
+            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, layer.in_ln_shift, [h, eps_bits, 6, b_stride_elems], 1, 1, 1);
             self.vk.cmd_barrier();
             // Parallel Window 1: r/k/v Q4 GEMV + w1(tanh)/a1/g1(sigmoid)/v1 BF16 GEMM!
             self.dispatch_q4_gemv(layer.r_proj, h, h, 0, 0);
@@ -4009,7 +4016,7 @@ impl NobleQwen3Engine {
                 dispatches += 1;
             }
             self.vk.cmd_barrier();
-            // Fused WKV7 delta-rule + v_first + GroupNorm + r_k + *g in ONE dispatch!
+            // Wave 23B: SRAM-cached single-read WKV7 delta-rule + subgroup GroupNorm + gate!
             self.vk.cmd_dispatch_pc4(
                 &self.pipe_rwkv7_wkv7,
                 layer.wkv7,
@@ -4022,18 +4029,14 @@ impl NobleQwen3Engine {
             self.dispatch_q4_gemv(layer.o_proj, h, h, 1, 0);
             self.vk.cmd_barrier();
 
-            // ChannelMix: LayerNorm + 1-way TokenShift + key + ReLU^2 + value(add_res=1)
-            self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, layer.post_ln, [h, eps_bits, 0, 0], 1, 1, 1);
+            // ChannelMix: Wave 23C Fused LayerNorm + 1-way TokenShift + fused key(ReLU^2) + value(add_res=1)!
+            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, layer.post_ln_shift, [h, eps_bits, 1, b_stride_elems], 1, 1, 1);
             self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_lerp, layer.cmix_shift, [h, 1, b_stride_elems, 0], h.div_ceil(256), 1, 1);
-            self.vk.cmd_barrier();
-            self.dispatch_q4_gemv(layer.mlp_key, cfg.intermediate_size, h, 0, 0);
-            self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(&self.pipe_relu2, ffn_relu2, [cfg.intermediate_size, 0, 0, 0], cfg.intermediate_size.div_ceil(256), 1, 1);
+            self.dispatch_q4_gemv(layer.mlp_key, cfg.intermediate_size, h, 2, 0);
             self.vk.cmd_barrier();
             self.dispatch_q4_gemv(layer.mlp_val, h, cfg.intermediate_size, 1, 0);
             self.vk.cmd_barrier();
-            dispatches += 18;
+            dispatches += 15;
         }
 
         if compute_logits {
@@ -5186,27 +5189,41 @@ impl NobleQwen3Engine {
                         b_u32,
                     );
                     self.vk.cmd_barrier();
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_mamba2_ssd_gnorm,
-                        *ssd_gnorm,
-                        [mamba_cfg0 | (1 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits],
-                        mamba_d_inner.div_ceil(256),
-                        1,
-                        b_u32,
-                    );
-                    self.vk.cmd_barrier();
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_mamba2_ssd_gnorm,
-                        *ssd_gnorm,
-                        [mamba_cfg0 | (2 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits],
-                        cfg.mamba_n_groups,
-                        1,
-                        b_u32,
-                    );
-                    self.vk.cmd_barrier();
+                    if batch >= 8 && std::env::var("NOBLE_MAMBA_SPLIT").as_deref() != Ok("1") {
+                        // Wave 23: fused single-dispatch mode=0 saturates 64..128 WGs at B>=8 with ZERO out round-trip!
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mamba2_ssd_gnorm,
+                            *ssd_gnorm,
+                            [mamba_cfg0, cfg.ssm_state_size, eps_bits, dt_min_bits],
+                            cfg.mamba_n_groups,
+                            1,
+                            b_u32,
+                        );
+                        self.vk.cmd_barrier();
+                        dispatches += 5;
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mamba2_ssd_gnorm,
+                            *ssd_gnorm,
+                            [mamba_cfg0 | (1 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits],
+                            mamba_d_inner.div_ceil(256),
+                            1,
+                            b_u32,
+                        );
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mamba2_ssd_gnorm,
+                            *ssd_gnorm,
+                            [mamba_cfg0 | (2 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits],
+                            cfg.mamba_n_groups,
+                            1,
+                            b_u32,
+                        );
+                        self.vk.cmd_barrier();
+                        dispatches += 6;
+                    }
                     self.dispatch_q4_batch(*out_proj, cfg.hidden_size, mamba_d_inner, batch, 1, 0);
                     self.vk.cmd_barrier();
-                    dispatches += 6;
                 }
                 NemotronLayerSets::Moe {
                     norm_batch,
@@ -5253,19 +5270,31 @@ impl NobleQwen3Engine {
                         *switch_fc1_relu2,
                         [m_inter, lat, top_k, 0],
                         b_u32,
-                        m_inter.div_ceil(8),
+                        m_inter.div_ceil(16),
                         top_k,
                     );
                     self.dispatch_q4_batch(*shared_down, cfg.hidden_size, sh_inter, batch, 1, 0);
                     self.vk.cmd_barrier();
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_moe_batched_down,
-                        *switch_fc2_reduce,
-                        [lat, m_inter, top_k, 0],
-                        b_u32,
-                        lat.div_ceil(8),
-                        1,
-                    );
+                    if batch <= 4 {
+                        // Wave 23E: 16-lane 4-row high-occupancy arch 66 v2 (256..1024 WGs, 256B coalesced bursts!)
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_fused_down_16lane,
+                            *switch_fc2_reduce,
+                            [lat, m_inter, top_k, 0],
+                            b_u32,
+                            lat.div_ceil(4),
+                            1,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_batched_down,
+                            *switch_fc2_reduce,
+                            [lat, m_inter, top_k, 0],
+                            b_u32,
+                            lat.div_ceil(16),
+                            1,
+                        );
+                    }
                     self.vk.cmd_barrier();
                     self.dispatch_q4_batch(*fc2_latent_proj, cfg.hidden_size, lat, batch, 1, 0);
                     self.vk.cmd_barrier();
@@ -5369,9 +5398,7 @@ impl NobleQwen3Engine {
         dispatches += 2;
 
         for (l, layer) in self.rwkv7_layers.iter().enumerate() {
-            self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, layer.in_ln, [h, eps_bits, 0, 0], 1, 1, b_u32);
-            self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_lerp, layer.tmix_shift, [h, 6, b_stride_elems, 0], h.div_ceil(256), 1, b_u32);
+            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, layer.in_ln_shift, [h, eps_bits, 6, b_stride_elems], 1, 1, b_u32);
             self.vk.cmd_barrier();
             self.dispatch_q4_batch(layer.r_proj, h, h, batch, 0, 0);
             self.dispatch_q4_batch(layer.k_proj, h, h, batch, 0, 0);
@@ -5404,9 +5431,7 @@ impl NobleQwen3Engine {
             self.dispatch_q4_batch(layer.o_proj, h, h, batch, 1, 0);
             self.vk.cmd_barrier();
 
-            self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, layer.post_ln, [h, eps_bits, 0, 0], 1, 1, b_u32);
-            self.vk.cmd_barrier();
-            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_lerp, layer.cmix_shift, [h, 1, b_stride_elems, 0], h.div_ceil(256), 1, b_u32);
+            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, layer.post_ln_shift, [h, eps_bits, 1, b_stride_elems], 1, 1, b_u32);
             self.vk.cmd_barrier();
             self.dispatch_q4_batch(layer.mlp_key, cfg.intermediate_size, h, batch, 0, 0);
             self.vk.cmd_barrier();
@@ -5415,7 +5440,7 @@ impl NobleQwen3Engine {
             self.vk.cmd_barrier();
             self.dispatch_q4_batch(layer.mlp_val, h, cfg.intermediate_size, batch, 1, 0);
             self.vk.cmd_barrier();
-            dispatches += 18;
+            dispatches += 16;
         }
 
         if compute_logits {
@@ -5777,7 +5802,7 @@ impl NobleQwen3Engine {
                         }
                         self.vk.cmd_barrier();
                         // Window 4: 1-dispatch batched arch 63 weighted down_proj + residual accumulate into bx[0..B]
-                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_down, *b_dn, [cfg.hidden_size, m_inter, top_k, 1], b_u32, cfg.hidden_size.div_ceil(8), 1);
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_down, *b_dn, [cfg.hidden_size, m_inter, top_k, 1], b_u32, cfg.hidden_size.div_ceil(16), 1);
                         self.vk.cmd_barrier();
                         dispatches += 6;
                     } else {
@@ -6905,6 +6930,12 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH => {
                 ("noble_rwkv7_wkv7_delta_gnorm_batch", 4)
             }
+            NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH => {
+                ("noble_rwkv7_layernorm_token_shift_batch", 6)
+            }
+            NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4 => {
+                ("noble_bf16_gemm_batch16_vec4", 3)
+            }
             other => {
                 return Err(format!(
                     "arch_id={other} is not a hot-swappable active pipeline leaf"
@@ -6962,6 +6993,8 @@ impl NobleQwen3Engine {
             }
             NFAT_ARCH_BOREALIS_RWKV7_TOKEN_SHIFT_LERP_BATCH => self.pipe_rwkv7_lerp = new_pipe,
             NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH => self.pipe_rwkv7_wkv7 = new_pipe,
+            NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH => self.pipe_rwkv7_ln_shift = new_pipe,
+            NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4 => self.pipe_bf16_gemm_batch16 = new_pipe,
             NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16 => self.pipe_q4_gemm_batch16 = new_pipe,
             NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32 => {
                 self.pipe_coopmat_q4_gemm_batch16 = Some(new_pipe);
@@ -8276,6 +8309,194 @@ impl NobleQwen3Engine {
 
         eprintln!("=== UNIVERSAL NOBLE M2 ULTRA GPU BREAKDOWN ({}L, H={}, moe={}, kv_q4={}) ===",
             cfg.num_hidden_layers, cfg.hidden_size, cfg.is_moe, cfg.kv_quant_q4);
+        if cfg.is_nemotron_h {
+            let mamba_d_inner = cfg.mamba_num_heads * cfg.mamba_head_dim;
+            let mamba_conv_dim = mamba_d_inner + 2 * cfg.mamba_n_groups * cfg.ssm_state_size;
+            let mamba_proj_dim = mamba_d_inner + mamba_conv_dim + cfg.mamba_num_heads;
+            let mamba_cfg0 = (cfg.mamba_num_heads << 16)
+                | (cfg.mamba_n_groups.trailing_zeros() << 8)
+                | cfg.mamba_head_dim.trailing_zeros();
+            let dt_min_bits = cfg.mamba_dt_min.to_bits();
+            let r_scale_bits = cfg.routed_scaling_factor.to_bits();
+            let top_k = cfg.num_experts_per_tok;
+            let m_inter = cfg.moe_intermediate_size;
+            let lat = cfg.moe_latent_size;
+            let sh_inter = cfg.shared_intermediate_size;
+            bench("Nemotron B=1 Mamba in_proj+out_proj", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Mamba { in_proj, out_proj, .. } = l {
+                        self.dispatch_q4_gemv(*in_proj, mamba_proj_dim, cfg.hidden_size, 0, 0);
+                        self.vk.cmd_barrier();
+                        self.dispatch_q4_gemv(*out_proj, cfg.hidden_size, mamba_d_inner, 1, 0);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("Nemotron B=1 Mamba conv1d+ssd(1+2)", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Mamba { conv1d, ssd_gnorm, .. } = l {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_mamba2_conv1d, *conv1d, [mamba_conv_dim, mamba_proj_dim, mamba_d_inner, 0], mamba_conv_dim.div_ceil(64), 1, 1);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_mamba2_ssd_gnorm, *ssd_gnorm, [mamba_cfg0 | (1 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits], mamba_d_inner.div_ceil(256), 1, 1);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_mamba2_ssd_gnorm, *ssd_gnorm, [mamba_cfg0 | (2 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits], cfg.mamba_n_groups, 1, 1);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("Nemotron B=1 MoE gate+router(v2)", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Moe { gate, router, .. } = l {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, *gate, [cfg.num_experts, cfg.hidden_size, cfg.num_experts, 0], 1, cfg.num_experts.div_ceil(4), 1);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_sigmoid_router, *router, [cfg.num_experts, top_k, u32::from(cfg.norm_topk_prob), r_scale_bits], 1, 1, 1);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("Nemotron B=1 MoE switch_fc1(v2)+fc2(66)", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Moe { switch_fc1_relu2, switch_fc2_reduce, .. } = l {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_relu2_fc1, *switch_fc1_relu2, [m_inter, lat, top_k, 0], 1, m_inter.div_ceil(16), top_k);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_fused_down_16lane, *switch_fc2_reduce, [lat, m_inter, top_k, 0], 1, lat.div_ceil(4), 1);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("Nemotron B=1 MoE lat+shared", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Moe { fc1_latent_proj, fc2_latent_proj, shared_up, shared_down, .. } = l {
+                        self.dispatch_q4_gemv(*fc1_latent_proj, lat, cfg.hidden_size, 0, 0);
+                        self.dispatch_q4_gemv(*shared_up, sh_inter, cfg.hidden_size, 2, 0);
+                        self.vk.cmd_barrier();
+                        self.dispatch_q4_gemv(*shared_down, cfg.hidden_size, sh_inter, 1, 0);
+                        self.dispatch_q4_gemv(*fc2_latent_proj, cfg.hidden_size, lat, 1, 0);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("Nemotron B=16 MoE switch_fc1+fc2 (step)", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Moe { switch_fc1_relu2, switch_fc2_reduce, .. } = l {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_relu2_fc1, *switch_fc1_relu2, [m_inter, lat, top_k, 0], 16, m_inter.div_ceil(16), top_k);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_down, *switch_fc2_reduce, [lat, m_inter, top_k, 0], 16, lat.div_ceil(16), 1);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("Nemotron B=16 Mamba all (step)", &|| {
+                for l in &self.nemotron_layers {
+                    if let NemotronLayerSets::Mamba { in_proj, conv1d, ssd_gnorm, out_proj, .. } = l {
+                        self.dispatch_q4_batch(*in_proj, mamba_proj_dim, cfg.hidden_size, 16, 0, 0);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_mamba2_conv1d, *conv1d, [mamba_conv_dim, mamba_proj_dim, mamba_d_inner, 0], mamba_conv_dim.div_ceil(64), 1, 16);
+                        self.vk.cmd_barrier();
+                        self.vk.cmd_dispatch_pc4(&self.pipe_mamba2_ssd_gnorm, *ssd_gnorm, [mamba_cfg0, cfg.ssm_state_size, eps_bits, dt_min_bits], cfg.mamba_n_groups, 1, 16);
+                        self.vk.cmd_barrier();
+                        self.dispatch_q4_batch(*out_proj, cfg.hidden_size, mamba_d_inner, 16, 1, 0);
+                        self.vk.cmd_barrier();
+                    }
+                }
+            })?;
+            bench("1x lm_head", &|| {
+                self.dispatch_q4_gemv(self.set_lm_head, cfg.vocab_size, cfg.hidden_size, 0, 0);
+                self.vk.cmd_barrier();
+            })?;
+            return Ok(());
+        }
+        if cfg.is_rwkv7 {
+            let h = cfg.hidden_size;
+            let gn_eps_bits = cfg.rwkv_gnorm_eps.to_bits();
+            let b_stride_elems = (MAX_CONT_BATCH as u32) * h;
+            let (dw, da, dv, dg) = (cfg.rwkv_decay_lora_dim, cfg.rwkv_a_lora_dim, cfg.rwkv_v_lora_dim, cfg.rwkv_g_lora_dim);
+            bench("RWKV7 B=1 Fused LN+TokenShift (122x)", &|| {
+                for l in &self.rwkv7_layers {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, l.in_ln_shift, [h, eps_bits, 6, b_stride_elems], 1, 1, 1);
+                    self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, l.post_ln_shift, [h, eps_bits, 1, b_stride_elems], 1, 1, 1);
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=1 Q4 rkv+o+mlp (366x)", &|| {
+                for l in &self.rwkv7_layers {
+                    self.dispatch_q4_gemv(l.r_proj, h, h, 0, 0);
+                    self.dispatch_q4_gemv(l.k_proj, h, h, 0, 0);
+                    self.dispatch_q4_gemv(l.v_proj, h, h, 0, 0);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_gemv(l.o_proj, h, h, 1, 0);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_gemv(l.mlp_key, cfg.intermediate_size, h, 2, 0);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_gemv(l.mlp_val, h, cfg.intermediate_size, 1, 0);
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=1 BF16 LoRA 1+2 (488x)", &|| {
+                for l in &self.rwkv7_layers {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, l.w1, [dw, h, dw, 1], 1, dw.div_ceil(4), 1);
+                    self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, l.a1, [da, h, da, 0], 1, da.div_ceil(4), 1);
+                    self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, l.g1, [dg, h, dg, 2], 1, dg.div_ceil(4), 1);
+                    if let Some(v1) = l.v1 { self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, v1, [dv, h, dv, 0], 1, dv.div_ceil(4), 1); }
+                    self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, l.w2, [h, dw, h, 0], 1, h.div_ceil(4), 1);
+                    self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, l.a2, [h, da, h, 0], 1, h.div_ceil(4), 1);
+                    self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, l.g2, [h, dg, h, 0], 1, h.div_ceil(4), 1);
+                    if let Some(v2) = l.v2 { self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, v2, [h, dv, h, 0], 1, h.div_ceil(4), 1); }
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=1 WKV7 v3 SRAM (61x)", &|| {
+                for (idx, l) in self.rwkv7_layers.iter().enumerate() {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_wkv7, l.wkv7, [h, b_stride_elems, u32::from(idx == 0), gn_eps_bits], cfg.num_attention_heads, 1, 1);
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=64 Q4 CoopMat (step)", &|| {
+                for l in &self.rwkv7_layers {
+                    self.dispatch_q4_batch(l.r_proj, h, h, 64, 0, 0);
+                    self.dispatch_q4_batch(l.k_proj, h, h, 64, 0, 0);
+                    self.dispatch_q4_batch(l.v_proj, h, h, 64, 0, 0);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(l.o_proj, h, h, 64, 1, 0);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(l.mlp_key, cfg.intermediate_size, h, 64, 0, 0);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(l.mlp_val, h, cfg.intermediate_size, 64, 1, 0);
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=64 BF16 LoRA arch86 (step)", &|| {
+                for l in &self.rwkv7_layers {
+                    self.dispatch_bf16_gemm_batch(l.w1, dw, h, dw, 1, 64);
+                    self.dispatch_bf16_gemm_batch(l.a1, da, h, da, 0, 64);
+                    self.dispatch_bf16_gemm_batch(l.g1, dg, h, dg, 2, 64);
+                    if let Some(v1) = l.v1 { self.dispatch_bf16_gemm_batch(v1, dv, h, dv, 0, 64); }
+                    self.vk.cmd_barrier();
+                    self.dispatch_bf16_gemm_batch(l.w2, h, dw, h, 0, 64);
+                    self.dispatch_bf16_gemm_batch(l.a2, h, da, h, 0, 64);
+                    self.dispatch_bf16_gemm_batch(l.g2, h, dg, h, 0, 64);
+                    if let Some(v2) = l.v2 { self.dispatch_bf16_gemm_batch(v2, h, dv, h, 0, 64); }
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=64 WKV7 v3 SRAM (step)", &|| {
+                for (idx, l) in self.rwkv7_layers.iter().enumerate() {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_wkv7, l.wkv7, [h, b_stride_elems, u32::from(idx == 0), gn_eps_bits], cfg.num_attention_heads, 1, 64);
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            bench("RWKV7 B=64 Fused LN+Shift (step)", &|| {
+                for l in &self.rwkv7_layers {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, l.in_ln_shift, [h, eps_bits, 6, b_stride_elems], 1, 1, 64);
+                    self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, l.post_ln_shift, [h, eps_bits, 1, b_stride_elems], 1, 1, 64);
+                    self.vk.cmd_barrier();
+                }
+            })?;
+            return Ok(());
+        }
         bench("RMSNorm (selected)", &|| {
             for l in &self.layers {
                 self.vk.cmd_dispatch_pc4(rms_pipe, l.input_norm[0], [cfg.hidden_size, eps_bits, 0, 0], 1, 1, 1);

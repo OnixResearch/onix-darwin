@@ -7,6 +7,7 @@
 pub mod apple_amx;
 pub mod apple_amx_int8;
 pub mod apple_amx_quant;
+pub mod apple_ane;
 pub mod apple_compute;
 pub mod display_ctl;
 pub mod image;

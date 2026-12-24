@@ -119,6 +119,8 @@ pub const NFAT_ARCH_BOREALIS_MOE_SIGMOID_BIAS_TOPK_ROUTER_F32: u32 = 81;
 pub const NFAT_ARCH_BOREALIS_MOE_BATCHED_RELU2_FC1_Q4: u32 = 82;
 pub const NFAT_ARCH_BOREALIS_RWKV7_TOKEN_SHIFT_LERP_BATCH: u32 = 83;
 pub const NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH: u32 = 84;
+pub const NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH: u32 = 85;
+pub const NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4: u32 = 86;
 
 /// Disjoint `NFAT` v3 architecture ID offset for native Apple Metal 3.1 MSL compute slices.
 /// Every Metal slice carries `arch_id = NFAT_ARCH_METAL_OFFSET + spirv_arch_id` (`1006..=1058`),
