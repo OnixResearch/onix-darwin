@@ -10,6 +10,11 @@ use serde_json::Value;
 pub const IM_END_ID: u32 = 151_645;
 pub const EOS_ID: u32 = 151_643;
 
+struct TrieNode {
+    children: Vec<(u8, usize)>,
+    token_id: Option<u32>,
+}
+
 pub struct BpeTokenizer {
     vocab: HashMap<String, u32>,
     id_to_piece: Vec<String>,
@@ -17,6 +22,7 @@ pub struct BpeTokenizer {
     special_tokens: Vec<(String, u32)>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+    rwkv_trie: Option<Vec<TrieNode>>,
 }
 
 fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
@@ -86,24 +92,70 @@ impl BpeTokenizer {
             id_to_piece[id as usize] = k.clone();
         }
 
-        let merges_arr = val["model"]["merges"]
-            .as_array()
-            .ok_or("missing model.merges")?;
-        let mut merges = HashMap::with_capacity(merges_arr.len());
-        for (rank, m) in merges_arr.iter().enumerate() {
-            if let Some(s) = m.as_str() {
-                if let Some((a, b)) = s.split_once(' ') {
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
+        let is_rwkv_trie = val["model"]["type"].as_str() == Some("RwkvTrie");
+
+        let mut merges = HashMap::new();
+        let rwkv_trie = if is_rwkv_trie {
+            let mut nodes = vec![TrieNode {
+                children: Vec::new(),
+                token_id: None,
+            }];
+            for (piece, &id) in &vocab {
+                if special_tokens.iter().any(|(_, sid)| *sid == id) {
+                    continue;
+                }
+                let mut raw_bytes = Vec::with_capacity(piece.len());
+                for ch in piece.chars() {
+                    if let Some(&b) = char_to_byte.get(&ch) {
+                        raw_bytes.push(b);
+                    } else {
+                        let mut tmp = [0u8; 4];
+                        raw_bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                }
+                if raw_bytes.is_empty() {
+                    continue;
+                }
+                let mut cur = 0usize;
+                for b in raw_bytes {
+                    let next = match nodes[cur].children.binary_search_by_key(&b, |&(k, _)| k) {
+                        Ok(idx) => nodes[cur].children[idx].1,
+                        Err(pos) => {
+                            let new_idx = nodes.len();
+                            nodes.push(TrieNode {
+                                children: Vec::new(),
+                                token_id: None,
+                            });
+                            nodes[cur].children.insert(pos, (b, new_idx));
+                            new_idx
+                        }
+                    };
+                    cur = next;
+                }
+                nodes[cur].token_id = Some(id);
+            }
+            Some(nodes)
+        } else {
+            let merges_arr = val["model"]["merges"]
+                .as_array()
+                .ok_or("missing model.merges")?;
+            merges.reserve(merges_arr.len());
+            for (rank, m) in merges_arr.iter().enumerate() {
+                if let Some(s) = m.as_str() {
+                    if let Some((a, b)) = s.split_once(' ') {
+                        merges.insert((a.to_string(), b.to_string()), rank);
+                    }
+                } else if let Some(pair) = m.as_array()
+                    && pair.len() == 2
+                    && let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str())
+                {
                     merges.insert((a.to_string(), b.to_string()), rank);
                 }
-            } else if let Some(pair) = m.as_array()
-                && pair.len() == 2
-                && let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str())
-            {
-                merges.insert((a.to_string(), b.to_string()), rank);
             }
-        }
+            None
+        };
 
-        let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
         Ok(Self {
             vocab,
             id_to_piece,
@@ -111,6 +163,7 @@ impl BpeTokenizer {
             special_tokens,
             byte_to_char,
             char_to_byte,
+            rwkv_trie,
         })
     }
 
@@ -138,6 +191,25 @@ impl BpeTokenizer {
     }
 
     pub fn format_chat(&self, messages: &[(String, String)], disable_thinking: bool) -> String {
+        if self.rwkv_trie.is_some() {
+            // Official RWKV-7 G1n chat template (prompt_style='bot')
+            let mut parts: Vec<String> = Vec::new();
+            for (role, content) in messages {
+                let label = match role.as_str() {
+                    "system" => "System",
+                    "user" => "User",
+                    "assistant" => "Bot",
+                    _ => "User",
+                };
+                parts.push(format!("{label}✿{}✿", content.trim()));
+            }
+            if disable_thinking {
+                parts.push("Bot✿<think></think>".to_string());
+            } else {
+                parts.push("Bot✿<think".to_string());
+            }
+            return parts.join("\n");
+        }
         if self.vocab.contains_key("<｜begin▁of▁sentence｜>")
             && !self.vocab.contains_key("<|im_start|>")
         {
@@ -191,9 +263,48 @@ impl BpeTokenizer {
         }
         out.push_str("<|im_start|>assistant\n");
         if disable_thinking && self.vocab.contains_key("<think>") {
-            out.push_str("<think>\n\n</think>\n\n");
+            if self.vocab.contains_key("<s>") && !self.vocab.contains_key("<|endoftext|>") {
+                // Nemotron-3.5 chat template: `<|im_start|>assistant\n<think></think>`
+                out.push_str("<think></think>");
+            } else {
+                out.push_str("<think>\n\n</think>\n\n");
+            }
         }
         out
+    }
+
+    fn encode_rwkv_trie(&self, bytes: &[u8], out: &mut Vec<u32>) {
+        let Some(nodes) = &self.rwkv_trie else {
+            return;
+        };
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut cur = 0usize;
+            let mut best_id: Option<u32> = None;
+            let mut best_end = i;
+            let mut j = i;
+            while j < bytes.len() {
+                match nodes[cur].children.binary_search_by_key(&bytes[j], |&(k, _)| k) {
+                    Ok(pos) => {
+                        cur = nodes[cur].children[pos].1;
+                        j += 1;
+                        if let Some(tid) = nodes[cur].token_id {
+                            best_id = Some(tid);
+                            best_end = j;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(tid) = best_id {
+                out.push(tid);
+                i = best_end;
+            } else {
+                // Fallback to 1-byte token (RWKV vocab encodes single byte `b` as `b + 1`)
+                out.push(u32::from(bytes[i]) + 1);
+                i += 1;
+            }
+        }
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -218,7 +329,11 @@ impl BpeTokenizer {
                 .min()
                 .unwrap_or(rest.len());
             let chunk = &rest[..next_special];
-            self.encode_plain_chunk(chunk, &mut out);
+            if self.rwkv_trie.is_some() {
+                self.encode_rwkv_trie(chunk.as_bytes(), &mut out);
+            } else {
+                self.encode_plain_chunk(chunk, &mut out);
+            }
             rest = &rest[next_special..];
         }
         out

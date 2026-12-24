@@ -39,7 +39,7 @@ pub struct MetalKernelContract {
 /// `1062..=1063` & Wave 18 Roofline `1064..=1068`), BitNet 1.58-bit, Batch16, Absorbed DeepSeek MLA,
 /// Fused K-Norm+RoPE+Q4 (`1059`), On-GPU Heavy-Hitter Landmark Promotion (`1060`), and True
 /// Attention-Score Heavy-Hitter Eviction (`1061`).
-pub const METAL_UNIVERSAL_SLICE_CONTRACTS: [MetalKernelContract; 71] = [
+pub const METAL_UNIVERSAL_SLICE_CONTRACTS: [MetalKernelContract; 79] = [
     MetalKernelContract { metal_arch_id: metal_arch_id(6), spirv_arch_id: 6, entry_name: "noble_coopmat_fp16_f32_gemm", storage_buffers: 3, local_size: [32, 4, 1] },
     MetalKernelContract { metal_arch_id: metal_arch_id(7), spirv_arch_id: 7, entry_name: "noble_coopmat_32x32_fp16_f32_gemm", storage_buffers: 3, local_size: [32, 4, 1] },
     MetalKernelContract { metal_arch_id: metal_arch_id(8), spirv_arch_id: 8, entry_name: "noble_coopmat_q4_f32_gemm", storage_buffers: 3, local_size: [32, 4, 1] },
@@ -111,6 +111,14 @@ pub const METAL_UNIVERSAL_SLICE_CONTRACTS: [MetalKernelContract; 71] = [
     MetalKernelContract { metal_arch_id: metal_arch_id(74), spirv_arch_id: 74, entry_name: "noble_batch_qk_norm_rope_meta_d128", storage_buffers: 4, local_size: [32, 1, 1] },
     MetalKernelContract { metal_arch_id: metal_arch_id(75), spirv_arch_id: 75, entry_name: "noble_batch_k_norm_rope_q4_write_meta_d128", storage_buffers: 5, local_size: [32, 1, 1] },
     MetalKernelContract { metal_arch_id: metal_arch_id(76), spirv_arch_id: 76, entry_name: "noble_batch_v_quant_q4_write_meta", storage_buffers: 4, local_size: [32, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(77), spirv_arch_id: 77, entry_name: "noble_relu2_f32", storage_buffers: 2, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(78), spirv_arch_id: 78, entry_name: "noble_layernorm_batch_vec4_bf16", storage_buffers: 4, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(79), spirv_arch_id: 79, entry_name: "noble_mamba2_conv1d_silu_batch", storage_buffers: 5, local_size: [64, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(80), spirv_arch_id: 80, entry_name: "noble_mamba2_ssd_gated_rmsnorm_batch", storage_buffers: 6, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(81), spirv_arch_id: 81, entry_name: "noble_moe_sigmoid_bias_topk_router_f32", storage_buffers: 4, local_size: [1, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(82), spirv_arch_id: 82, entry_name: "noble_moe_batched_relu2_fc1_q4_uvec4_bf16", storage_buffers: 6, local_size: [32, 2, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(83), spirv_arch_id: 83, entry_name: "noble_rwkv7_token_shift_lerp_batch", storage_buffers: 4, local_size: [256, 1, 1] },
+    MetalKernelContract { metal_arch_id: metal_arch_id(84), spirv_arch_id: 84, entry_name: "noble_rwkv7_wkv7_delta_gnorm_batch", storage_buffers: 4, local_size: [64, 1, 1] },
 ];
 
 /// Look up the Metal 3.1 kernel contract for a given `metal_arch_id` (`1011..=1058`).
@@ -579,8 +587,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metal_universal_71_slice_contract_invariants() {
-        assert_eq!(METAL_UNIVERSAL_SLICE_CONTRACTS.len(), 71);
+    fn metal_universal_79_slice_contract_invariants() {
+        assert_eq!(METAL_UNIVERSAL_SLICE_CONTRACTS.len(), 79);
         let mut prev_id = 0u32;
         for c in METAL_UNIVERSAL_SLICE_CONTRACTS {
             assert!(c.metal_arch_id >= NFAT_ARCH_METAL_OFFSET);

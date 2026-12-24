@@ -619,9 +619,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ptx_universal_71_slice_contract_invariants() {
+    fn ptx_universal_79_slice_contract_invariants() {
         let contracts = ptx_universal_53_contracts();
-        assert_eq!(contracts.len(), 71);
+        assert_eq!(contracts.len(), 79);
         let mut prev = 0u32;
         for c in contracts {
             assert!(c.ptx_arch_id >= NFAT_ARCH_PTX_OFFSET);
