@@ -96,7 +96,9 @@ struct AppState {
 /// into `2 <= B <= 16` paged-KV GPU batches (`run_continuous_batch`), while preserving the full-speed
 /// solo path (draft spec / suffix-spec+Burst-8 / Radix KV cache / sampled SSE) when `B == 1`!
 fn run_batch_scheduler_loop(state: Arc<AppState>) {
-    let supports_batch = state.model_config.kv_quant_q4 || state.model_config.mla_latent_absorb;
+    let supports_batch = state.model_config.kv_quant_q4
+        || state.model_config.mla_latent_absorb
+        || state.model_config.is_rwkv7;
     let max_seq = state.max_seq;
     loop {
         let mut batch: Vec<ContinuousBatchRequest> = {
@@ -122,11 +124,12 @@ fn run_batch_scheduler_loop(state: Arc<AppState>) {
                     };
                     let next_b = picked.len() + 1;
                     let next_stride = max_seq / next_b;
+                    let no_kv_limit = state.model_config.is_rwkv7;
                     let next_fits = !next.prompt_ids.is_empty()
-                        && next.prompt_ids.len() + next.max_tokens + 2 <= next_stride;
+                        && (no_kv_limit || next.prompt_ids.len() + next.max_tokens + 2 <= next_stride);
                     let all_existing_fit = picked.iter().all(|r| {
                         !r.prompt_ids.is_empty()
-                            && r.prompt_ids.len() + r.max_tokens + 2 <= next_stride
+                            && (no_kv_limit || r.prompt_ids.len() + r.max_tokens + 2 <= next_stride)
                     });
                     if next_fits && all_existing_fit {
                         picked.push(q.pop_front().expect("front exists"));

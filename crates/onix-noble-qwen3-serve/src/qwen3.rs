@@ -4887,6 +4887,124 @@ impl NobleQwen3Engine {
         let mut gen_counts: Vec<usize> = vec![0; batch];
         let mut finished: Vec<bool> = vec![false; batch];
 
+        // Wave 23: Recurrent architectures (RWKV-7 WKV7 state + Nemotron-H Mamba-2 SSM state)
+        // bind per-request recurrent state directly to fixed slot index `0..batch`. Running a
+        // unified fixed-slot lockstep loop guarantees 100% slot isolation across varying prompt
+        // lengths and early EOS retirements, while allowing shorter prompts to begin decoding
+        // immediately without waiting for longer prompts to finish prefilling!
+        if self.config.is_rwkv7 || self.config.is_nemotron_h {
+            let no_kv_limit = self.config.is_rwkv7;
+            let samplings: Vec<SamplingParams> = jobs.iter().map(|j| j.sampling).collect();
+            let mut cur_toks: Vec<u32> = vec![0; batch];
+            let mut prefill_ms = vec![0.0f64; batch];
+            let mut dec_start: Vec<Option<Instant>> = vec![None; batch];
+            let mut per_req_done_s: Vec<f64> = vec![0.0; batch];
+            let t_batch0 = Instant::now();
+            for b in 0..batch {
+                if jobs[b].prompt_ids.is_empty() {
+                    finished[b] = true;
+                }
+            }
+            let mut step = 0usize;
+            while !finished.iter().all(|&f| f) {
+                let mut toks = Vec::with_capacity(batch);
+                let mut poss = Vec::with_capacity(batch);
+                let mut any_sampling = false;
+                for b in 0..batch {
+                    let plen = jobs[b].prompt_ids.len();
+                    if finished[b] {
+                        toks.push(0);
+                        poss.push(1u32.min(slot_stride.saturating_sub(1) as u32));
+                    } else if step < plen {
+                        toks.push(jobs[b].prompt_ids[step]);
+                        poss.push(step as u32);
+                        if step + 1 == plen {
+                            any_sampling = true;
+                        }
+                    } else {
+                        toks.push(cur_toks[b]);
+                        poss.push(step as u32);
+                        any_sampling = true;
+                    }
+                }
+                let step_res = if any_sampling {
+                    self.batch_decode_step_sampled(
+                        &toks,
+                        &poss,
+                        &kv_bases,
+                        &samplings,
+                        &mut rng_states,
+                    )
+                } else {
+                    self.batch_decode_step(&toks, &poss, &kv_bases, false)
+                };
+                match step_res {
+                    Ok(preds) => {
+                        for b in 0..batch {
+                            if finished[b] {
+                                continue;
+                            }
+                            let plen = jobs[b].prompt_ids.len();
+                            if step + 1 < plen {
+                                continue;
+                            }
+                            let tok = preds[b];
+                            let is_first = step + 1 == plen;
+                            if is_first {
+                                prefill_ms[b] = t_batch0.elapsed().as_secs_f64() * 1000.0;
+                                dec_start[b] = Some(Instant::now());
+                                if stop_ids.contains(&tok) || jobs[b].max_tokens == 0 {
+                                    finished[b] = true;
+                                    per_req_done_s[b] = 0.0;
+                                    continue;
+                                }
+                            } else if stop_ids.contains(&tok) {
+                                finished[b] = true;
+                                per_req_done_s[b] =
+                                    dec_start[b].map_or(0.0, |t| t.elapsed().as_secs_f64());
+                                continue;
+                            }
+                            let _ = jobs[b].tx.send(BatchTokenEvent::Token(tok));
+                            gen_counts[b] += 1;
+                            cur_toks[b] = tok;
+                            if gen_counts[b] >= jobs[b].max_tokens
+                                || (!no_kv_limit && step + 1 >= slot_stride)
+                            {
+                                finished[b] = true;
+                                per_req_done_s[b] =
+                                    dec_start[b].map_or(0.0, |t| t.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        for j in &jobs {
+                            let _ = j.tx.send(BatchTokenEvent::Error(e.clone()));
+                        }
+                        return;
+                    }
+                }
+                step += 1;
+            }
+            let disp_used = self.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
+            for (b, j) in jobs.iter().enumerate() {
+                let req_dec = gen_counts[b].saturating_sub(1);
+                let req_tps = if per_req_done_s[b] > 0.0 && req_dec > 0 {
+                    (req_dec as f64) / per_req_done_s[b]
+                } else {
+                    0.0
+                };
+                let _ = j.tx.send(BatchTokenEvent::Done {
+                    batch_size: batch,
+                    prefill_ms: prefill_ms[b],
+                    prefix_cache_hit_tokens: 0,
+                    decode_tok_s: req_tps,
+                    spec_mean_accepted: 0.0,
+                    dispatches: disp_used,
+                });
+            }
+            return;
+        }
+
         // 1. Batched prefill across all B concurrent requests (handles varying prompt lengths)
         // Wave 18: For dense Q4-KV models with prompt >= 9 tokens, prefill each slot's prefix
         // [..len-1] via paged `stream_prefill_chunk_at` (CoopMat/Tensor-Core 64-tok chunks!),
