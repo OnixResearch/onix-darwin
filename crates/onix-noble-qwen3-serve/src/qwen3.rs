@@ -26,6 +26,7 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4,
     NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32,
     NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32, NFAT_ARCH_BOREALIS_EMBED_Q4,
+    NFAT_ARCH_BOREALIS_GQA_ATTN_4H_Q4KV_BATCH_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
@@ -489,9 +490,10 @@ impl GemvMode {
 }
 
 /// Empirical NVIDIA Blackwell (`GB10`, `sm_121a`, 48 SMs, 128B L2 cachelines) schedule selector:
-/// 16-lane 4-row GEMV (`arch 20`) maximizes activation reuse and coalesced 128B warp loads.
+/// Wave 20: 16-lane 2-row GEMV (`arch 17`) with `ld.global.nc` beats 4-row on GB10 (`84.85` vs `84.27 tok/s`),
+/// while `lm_head` (`n >= 32768`) keeps 4-row (`arch 20`, `213.7 GB/s`).
 fn select_auto_gemv_mode_blackwell(n: u32, k: u32) -> GemvMode {
-    if n.is_multiple_of(16) && k.is_multiple_of(512) {
+    if n >= 32_768 && n.is_multiple_of(16) && k.is_multiple_of(512) {
         return GemvMode::Row4;
     }
     if n.is_multiple_of(8) && k.is_multiple_of(512) {
@@ -1140,6 +1142,7 @@ pub struct NobleQwen3Engine {
     pipe_kv_quant_q4: ComputePipeline,
     pipe_gqa_flash8_q4kv: ComputePipeline,
     pipe_gqa_flash8_q4kv_batch: ComputePipeline,
+    pipe_gqa_4h_q4kv_batch: ComputePipeline,
     pipe_bf16_gemv: ComputePipeline,
     pipe_mla_qk_rope_pack: ComputePipeline,
     pipe_mla_attn_fp32: ComputePipeline,
@@ -1304,6 +1307,7 @@ impl NobleQwen3Engine {
         let pipe_kv_quant_q4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE)?, "noble_kv_quant_q4_write", 3, 16)?;
         let pipe_gqa_flash8_q4kv = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128)?, "noble_gqa_attn_flash8_q4kv_d128", 6, 16)?;
         let pipe_gqa_flash8_q4kv_batch = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128)?, "noble_gqa_attn_flash8_q4kv_batch_d128", 7, 16)?;
+        let pipe_gqa_4h_q4kv_batch = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_GQA_ATTN_4H_Q4KV_BATCH_D128)?, "noble_gqa_attn_4h_q4kv_batch_d128", 7, 16)?;
         let pipe_bf16_gemv = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4)?, "noble_bf16_gemv_vec4", 3, 16)?;
         let pipe_mla_qk_rope_pack = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK)?, "noble_mla_qk_rope_d192_kv_pack", 6, 16)?;
         let pipe_mla_attn_fp32 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128)?, "noble_mla_attn_flash8_d192_v128", 4, 16)?;
@@ -2282,6 +2286,7 @@ impl NobleQwen3Engine {
             pipe_kv_quant_q4,
             pipe_gqa_flash8_q4kv,
             pipe_gqa_flash8_q4kv_batch,
+            pipe_gqa_4h_q4kv_batch,
             pipe_bf16_gemv,
             pipe_mla_qk_rope_pack,
             pipe_mla_attn_fp32,
@@ -2430,6 +2435,76 @@ impl NobleQwen3Engine {
     }
 
     #[inline]
+    fn gqa_4h_batch_active(&self, batch: usize, kv_len: u32) -> bool {
+        let cfg = &self.config;
+        if cfg.head_dim != 128
+            || cfg.gqa_ratio_shift < 2
+            || !cfg.num_attention_heads.is_multiple_of(4)
+        {
+            return false;
+        }
+        match std::env::var("NOBLE_GQA_4H").as_deref() {
+            Ok("0") => false,
+            Ok("1") => batch >= 1,
+            Ok("8") => batch >= 8,
+            Ok("16") => batch >= 16,
+            Ok("32") => batch >= 32,
+            // Wave 20 empirical crossover across both chips:
+            // - GB10 (PTX): arch 2070 wins at B>=32 for all seq >= 256 (+8.8% at 1696t, 1022.8 tok/s 4096t)
+            // - M2 Ultra (Borealis): arch 45 Flash8 leads at seq<=256 & B<=16 (exact_b1_parity=true);
+            //   arch 70 4-head GQA cuts KV reads 4x for long-prompt prefill (B>=32 && kv_len>=512, +12.0% at 1696t)!
+            _ => {
+                if self.vk.is_cuda_ptx() {
+                    batch >= 32
+                } else {
+                    batch >= 32 && kv_len >= 512
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn dispatch_gqa_q4kv_batch(
+        &self,
+        set: VkDescriptorSet,
+        batch: usize,
+        kv_len: u32,
+        attn_scale_bits: u32,
+    ) {
+        let cfg = &self.config;
+        let b_u32 = batch as u32;
+        if self.gqa_4h_batch_active(batch, kv_len) {
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_gqa_4h_q4kv_batch,
+                set,
+                [
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.gqa_ratio_shift,
+                    attn_scale_bits,
+                ],
+                cfg.num_attention_heads / 4,
+                1,
+                b_u32,
+            );
+        } else {
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_gqa_flash8_q4kv_batch,
+                set,
+                [
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.gqa_ratio_shift,
+                    attn_scale_bits,
+                ],
+                cfg.num_attention_heads,
+                1,
+                b_u32,
+            );
+        }
+    }
+
+    #[inline]
     fn coopmat_64x16_active(&self, batch: usize) -> bool {
         if self.vk.is_cuda_ptx() || self.pipe_coopmat_q4_gemm_b16_64x16.is_none() {
             return false;
@@ -2476,20 +2551,16 @@ impl NobleQwen3Engine {
         } else if self.coopmat_batch_active(batch)
             && let Some(ref coop_pipe) = self.pipe_coopmat_q4_gemm_batch16
         {
-            let (ny, tz) = if self.vk.is_cuda_ptx() {
-                // Wave 15B Blackwell v2 4-warp 64x64 Tensor-Core tile (one-shot v4 weight load, 144B zero-bank-conflict SRAM)
-                (n.div_ceil(64), b_u32.div_ceil(64))
-            } else {
-                // Wave 15B Apple M2 Ultra 4-SIMDgroup 32(N)x64(B)x32(K) CoopMat tile (4x weight reuse, 14 KiB SRAM)
-                (n.div_ceil(32), b_u32.div_ceil(64))
-            };
+            // Unified 64(N) x 64(B) x 64(K) hardware CoopMat/Tensor-Core tile across BOTH:
+            // - Wave 20 Apple M2 Ultra 8-SIMDgroup `arch 53 v4` (512 MMAs/barrier, 2x less X traffic, uvec2 W)
+            // - Wave 15B Blackwell `arch 2053 v2` (4-warp Tensor-Core MMA, one-shot v4 weight load)
             self.vk.cmd_dispatch_pc4(
                 coop_pipe,
                 set,
                 [n, k, fb, dst_off],
                 1,
-                ny,
-                tz,
+                n.div_ceil(64),
+                b_u32.div_ceil(64),
             );
         } else if (self.config.is_moe && batch > 4) || batch > 8 {
             // Wave 18: MoE models (`Qwen3-Coder-30B`, `DeepSeek-V2-Lite`) win +11.4% at B=5..8 with
@@ -3667,14 +3738,8 @@ impl NobleQwen3Engine {
                     self.vk.cmd_barrier();
 
                     let gqa_set = gqa_attn_batch.expect("gqa_attn_batch");
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_gqa_flash8_q4kv_batch,
-                        gqa_set,
-                        [cfg.num_attention_heads, cfg.num_key_value_heads, cfg.gqa_ratio_shift, attn_scale_bits],
-                        cfg.num_attention_heads,
-                        1,
-                        b_u32,
-                    );
+                    let max_seq_b = positions.iter().copied().max().unwrap_or(0) + 1;
+                    self.dispatch_gqa_q4kv_batch(gqa_set, batch, max_seq_b, attn_scale_bits);
                     self.vk.cmd_barrier();
                     dispatches += 5 + (batch as u64) * 4;
                 }
@@ -3975,8 +4040,10 @@ impl NobleQwen3Engine {
         while gen_ids.len() < max_tokens && pos < self.max_seq {
             let rem = max_tokens - gen_ids.len();
             // Cap suffix draft at K <= 6 (B <= 7) so verify always shares the exact FP32
-            // `arch 43` reduction path with B=1 (while continuous batching B >= 8 uses Tensor Core arch 53).
-            let max_draft = 6.min(rem.saturating_sub(1)).min(self.max_seq.saturating_sub(pos + 1));
+            // `arch 43` reduction path with B=1 (preserving 100% Lean-proven exact greedy parity).
+            let max_draft = 6
+                .min(rem.saturating_sub(1))
+                .min(self.max_seq.saturating_sub(pos + 1));
             let can_batch = (self.config.kv_quant_q4 || self.config.mla_latent_absorb) && max_draft >= 1;
             let drafts = if can_batch {
                 propose_suffix_draft(&history, max_draft)
@@ -4828,19 +4895,12 @@ impl NobleQwen3Engine {
                 );
                 self.vk.cmd_barrier();
 
-                self.vk.cmd_dispatch_pc4(
-                    &self.pipe_gqa_flash8_q4kv_batch,
-                    *attn_b,
-                    [
-                        cfg.num_attention_heads,
-                        cfg.num_key_value_heads,
-                        cfg.gqa_ratio_shift,
-                        attn_scale_bits,
-                    ],
-                    cfg.num_attention_heads,
-                    1,
-                    b_u32,
-                );
+                let chunk_kv_len = if ring_mask == 0 {
+                    (write_cursor - kv_base) + b_u32
+                } else {
+                    active_kv_len
+                };
+                self.dispatch_gqa_q4kv_batch(*attn_b, batch, chunk_kv_len, attn_scale_bits);
                 self.vk.cmd_barrier();
                 dispatches += 8;
             } else {
@@ -4964,6 +5024,9 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32 => {
                 ("noble_coopmat_q4_gemm_b16_64x16_f32", 5)
             }
+            NFAT_ARCH_BOREALIS_GQA_ATTN_4H_Q4KV_BATCH_D128 => {
+                ("noble_gqa_attn_4h_q4kv_batch_d128", 7)
+            }
             other => {
                 return Err(format!(
                     "arch_id={other} is not a hot-swappable active pipeline leaf"
@@ -4989,6 +5052,9 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_RMSNORM_BATCH_VEC4_BF16 => self.pipe_rmsnorm_batch = new_pipe,
             NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128 => {
                 self.pipe_gqa_flash8_q4kv_batch = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_GQA_ATTN_4H_Q4KV_BATCH_D128 => {
+                self.pipe_gqa_4h_q4kv_batch = new_pipe
             }
             NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16 => self.pipe_q4_gemm_batch16 = new_pipe,
             NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32 => {
