@@ -13,13 +13,13 @@ mod tokenizer;
 mod vulkan;
 mod wave100x;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -33,14 +33,45 @@ use crate::noble_store::{
     write_verified_castore_object_pair, ComposedFnChainSpec, NobleStoreDir,
     NobleStoreFnFusionNode, NobleStoreFnNode, NobleUniversalGpuStoreManifest,
 };
-use crate::qwen3::{ModelConfig, NobleQwen3Engine};
+use crate::qwen3::{
+    BatchTokenEvent, ContinuousBatchRequest, ModelConfig, NobleQwen3Engine, SamplingParams,
+    MAX_CONT_BATCH,
+};
 use crate::tokenizer::BpeTokenizer;
 use crate::vulkan::GpuBackendKind;
+
+struct BatchScheduler {
+    queue: Mutex<VecDeque<ContinuousBatchRequest>>,
+    cv: Condvar,
+    coalesce_ms: u64,
+}
+
+impl BatchScheduler {
+    fn new() -> Self {
+        let coalesce_ms = std::env::var("NOBLE_BATCH_COALESCE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3)
+            .min(50);
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            coalesce_ms,
+        }
+    }
+
+    fn submit(&self, req: ContinuousBatchRequest) {
+        let mut q = self.queue.lock().expect("scheduler queue lock");
+        q.push_back(req);
+        self.cv.notify_one();
+    }
+}
 
 struct AppState {
     artifact_source: NobleStoreDir,
     model_id: String,
     device_name: String,
+    max_seq: usize,
     model_config: ModelConfig,
     draft_config: Option<ModelConfig>,
     stop_token_ids: Vec<u32>,
@@ -53,9 +84,237 @@ struct AppState {
     tokenizer: BpeTokenizer,
     engine: Mutex<NobleQwen3Engine>,
     draft_engine: Option<Mutex<NobleQwen3Engine>>,
+    scheduler: BatchScheduler,
+    req_counter: AtomicU64,
     suffix_spec_enabled: bool,
     last_decode_tok_s: Mutex<f64>,
     last_spec_accepted: Mutex<f64>,
+}
+
+/// Wave 17B: Background Continuous-Batching HTTP Scheduler.
+/// Coalesces concurrent `/v1/chat/completions` arrivals within `NOBLE_BATCH_COALESCE_MS` (default 3ms)
+/// into `2 <= B <= 16` paged-KV GPU batches (`run_continuous_batch`), while preserving the full-speed
+/// solo path (draft spec / suffix-spec+Burst-8 / Radix KV cache / sampled SSE) when `B == 1`!
+fn run_batch_scheduler_loop(state: Arc<AppState>) {
+    let supports_batch = state.model_config.kv_quant_q4 || state.model_config.mla_latent_absorb;
+    let max_seq = state.max_seq;
+    loop {
+        let mut batch: Vec<ContinuousBatchRequest> = {
+            let mut q = state.scheduler.queue.lock().expect("scheduler queue lock");
+            while q.is_empty() {
+                q = state.scheduler.cv.wait(q).expect("scheduler cv wait");
+            }
+            if supports_batch && q.len() == 1 && state.scheduler.coalesce_ms > 0 {
+                let deadline = Duration::from_millis(state.scheduler.coalesce_ms);
+                let (guard, _) = state
+                    .scheduler
+                    .cv
+                    .wait_timeout_while(q, deadline, |qq| qq.len() == 1)
+                    .expect("scheduler cv wait_timeout");
+                q = guard;
+            }
+            let first = q.pop_front().expect("non-empty queue");
+            let mut picked = vec![first];
+            if supports_batch {
+                while picked.len() < MAX_CONT_BATCH {
+                    let Some(next) = q.front() else {
+                        break;
+                    };
+                    let next_b = picked.len() + 1;
+                    let next_stride = max_seq / next_b;
+                    let next_fits = !next.prompt_ids.is_empty()
+                        && next.prompt_ids.len() + next.max_tokens + 2 <= next_stride;
+                    let all_existing_fit = picked.iter().all(|r| {
+                        !r.prompt_ids.is_empty()
+                            && r.prompt_ids.len() + r.max_tokens + 2 <= next_stride
+                    });
+                    if next_fits && all_existing_fit {
+                        picked.push(q.pop_front().expect("front exists"));
+                    } else {
+                        break;
+                    }
+                }
+            }
+            picked
+        };
+
+        let eng = state.engine.lock().expect("engine lock");
+        if batch.len() >= 2 {
+            eng.run_continuous_batch(batch, &state.stop_token_ids);
+            continue;
+        }
+
+        let req = batch.pop().expect("single request");
+        let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
+
+        if req.use_spec
+            && !req.stream_mode
+            && req.sampling.is_greedy()
+            && let Some(ref draft_mtx) = state.draft_engine
+        {
+            let draft = draft_mtx.lock().expect("draft lock");
+            match eng.speculative_generate(
+                &draft,
+                &req.prompt_ids,
+                req.max_tokens,
+                &state.stop_token_ids,
+            ) {
+                Ok((ids, stats)) => {
+                    let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
+                    for tok in ids {
+                        if req.tx.send(BatchTokenEvent::Token(tok)).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = req.tx.send(BatchTokenEvent::Done {
+                        batch_size: 1,
+                        prefill_ms: stats.prefill_ms,
+                        prefix_cache_hit_tokens: stats.prefix_cache_hit_tokens,
+                        decode_tok_s: stats.decode_tok_s,
+                        spec_mean_accepted: stats.mean_accepted_per_step,
+                        dispatches: disp_used,
+                    });
+                }
+                Err(e) => {
+                    let _ = req.tx.send(BatchTokenEvent::Error(e));
+                }
+            }
+            continue;
+        }
+
+        if req.use_spec
+            && !req.stream_mode
+            && req.sampling.is_greedy()
+            && state.suffix_spec_enabled
+            && (eng.config.kv_quant_q4 || eng.config.mla_latent_absorb)
+        {
+            match eng.suffix_speculative_generate(
+                &req.prompt_ids,
+                req.max_tokens,
+                &state.stop_token_ids,
+                req.use_cache,
+            ) {
+                Ok((ids, stats)) => {
+                    let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
+                    for tok in ids {
+                        if req.tx.send(BatchTokenEvent::Token(tok)).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = req.tx.send(BatchTokenEvent::Done {
+                        batch_size: 1,
+                        prefill_ms: stats.prefill_ms,
+                        prefix_cache_hit_tokens: stats.prefix_cache_hit_tokens,
+                        decode_tok_s: stats.decode_tok_s,
+                        spec_mean_accepted: stats.mean_accepted_per_step,
+                        dispatches: disp_used,
+                    });
+                }
+                Err(e) => {
+                    let _ = req.tx.send(BatchTokenEvent::Error(e));
+                }
+            }
+            continue;
+        }
+
+        // Solo prefill + decode (supports greedy Burst-8 AND live sampled / SSE streaming!)
+        let mut rng_state = req.sampling.seed;
+        let t_prefill = Instant::now();
+        let (first_tok, hit_toks) = match eng.prefill_and_sample_with_sampling(
+            &req.prompt_ids,
+            req.use_cache,
+            &req.sampling,
+            &mut rng_state,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = req.tx.send(BatchTokenEvent::Error(e));
+                continue;
+            }
+        };
+        let pf_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let mut cur_tok = first_tok;
+        let mut pos = req.prompt_ids.len();
+        let mut gen_count = 0usize;
+        let t_dec = Instant::now();
+        let burst_n = if req.stream_mode || !req.sampling.is_greedy() {
+            1
+        } else {
+            eng.configured_burst_n()
+        };
+
+        if burst_n <= 1 {
+            for step in 0..req.max_tokens {
+                if state.stop_token_ids.contains(&cur_tok) {
+                    break;
+                }
+                gen_count += 1;
+                if req.tx.send(BatchTokenEvent::Token(cur_tok)).is_err() {
+                    break;
+                }
+                if step + 1 >= req.max_tokens || pos >= eng.max_seq {
+                    break;
+                }
+                match eng.decode_step_sampled(cur_tok, pos, &req.sampling, &mut rng_state) {
+                    Ok(next) => {
+                        cur_tok = next;
+                        pos += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+        } else if !state.stop_token_ids.contains(&cur_tok) && req.max_tokens > 0 {
+            gen_count += 1;
+            let mut client_open = req.tx.send(BatchTokenEvent::Token(cur_tok)).is_ok();
+            while client_open && gen_count < req.max_tokens && pos < eng.max_seq {
+                let rem = (req.max_tokens - gen_count).min(eng.max_seq - pos);
+                let step_n = burst_n.min(rem);
+                match eng.decode_burst_n(cur_tok, pos, step_n) {
+                    Ok(produced) => {
+                        let mut stopped = false;
+                        for tok in produced {
+                            if state.stop_token_ids.contains(&tok) {
+                                stopped = true;
+                                break;
+                            }
+                            gen_count += 1;
+                            if req.tx.send(BatchTokenEvent::Token(tok)).is_err() {
+                                client_open = false;
+                                stopped = true;
+                                break;
+                            }
+                            cur_tok = tok;
+                            pos += 1;
+                            if gen_count >= req.max_tokens || pos >= eng.max_seq {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let decode_toks = gen_count.saturating_sub(1);
+        let tps = if dec_s > 0.0 && decode_toks > 0 {
+            (decode_toks as f64) / dec_s
+        } else {
+            0.0
+        };
+        let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
+        let _ = req.tx.send(BatchTokenEvent::Done {
+            batch_size: 1,
+            prefill_ms: pf_ms,
+            prefix_cache_hit_tokens: hit_toks,
+            decode_tok_s: tps,
+            spec_mean_accepted: 0.0,
+            dispatches: disp_used,
+        });
+    }
 }
 
 fn unix_secs() -> u64 {
@@ -219,6 +478,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "last_spec_mean_accepted": last_acc,
                     "speculative_decoding_active": state.draft_engine.is_some() || state.suffix_spec_enabled,
                     "suffix_spec_enabled": state.suffix_spec_enabled,
+                    "continuous_batching_scheduler": true,
+                    "batch_coalesce_ms": state.scheduler.coalesce_ms,
+                    "max_cont_batch": MAX_CONT_BATCH,
+                    "sampling_supported": true,
                     "radix_kv_entries": rc_entries,
                     "radix_kv_hits": rc_hits,
                     "radix_kv_hit_tokens": rc_hit_toks
@@ -1180,6 +1443,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let stream_mode = req_json["stream"].as_bool().unwrap_or(false);
             let use_spec = req_json["speculative"].as_bool().unwrap_or(true);
             let use_cache = req_json["prefix_cache"].as_bool().unwrap_or(true);
+            let temperature = req_json["temperature"].as_f64().unwrap_or(0.0) as f32;
+            let top_p = req_json["top_p"].as_f64().unwrap_or(1.0) as f32;
+            let top_k = req_json["top_k"].as_u64().unwrap_or(0) as usize;
+            let seq_n = state.req_counter.fetch_add(1, Ordering::Relaxed);
+            let seed = req_json["seed"]
+                .as_u64()
+                .unwrap_or_else(|| unix_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq_n);
+            let sampling = SamplingParams {
+                temperature,
+                top_p,
+                top_k,
+                seed,
+            };
             let mut msgs: Vec<(String, String)> = Vec::new();
             if let Some(arr) = req_json["messages"].as_array() {
                 for m in arr {
@@ -1426,50 +1702,31 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
 
-            let eng = state.engine.lock().expect("engine lock");
-            let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
-            let (gen_ids, prefill_ms, prefix_hit_toks, dec_tps, mean_spec_acc) = if use_spec && !stream_mode && let Some(ref draft_mtx) = state.draft_engine {
-                let draft = draft_mtx.lock().expect("draft lock");
-                match eng.speculative_generate(&draft, &prompt_ids, max_tokens, &state.stop_token_ids) {
-                    Ok((ids, stats)) => (ids, stats.prefill_ms, stats.prefix_cache_hit_tokens, stats.decode_tok_s, stats.mean_accepted_per_step),
-                    Err(e) => {
-                        write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
-                        return;
-                    }
-                }
-            } else if use_spec && !stream_mode && state.suffix_spec_enabled && (eng.config.kv_quant_q4 || eng.config.mla_latent_absorb) {
-                match eng.suffix_speculative_generate(&prompt_ids, max_tokens, &state.stop_token_ids, use_cache) {
-                    Ok((ids, stats)) => (ids, stats.prefill_ms, stats.prefix_cache_hit_tokens, stats.decode_tok_s, stats.mean_accepted_per_step),
-                    Err(e) => {
-                        write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
-                        return;
-                    }
-                }
-            } else {
-                let t_prefill = Instant::now();
-                let (first_tok, hit_toks) = match eng.prefill_and_sample_with_cache(&prompt_ids, use_cache) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if !stream_mode {
-                            write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
-                        }
-                        return;
-                    }
-                };
-                let pf_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-                let mut gids = Vec::with_capacity(max_tokens);
-                let mut cur_tok = first_tok;
-                let mut pos = prompt_len;
-                let t_dec = Instant::now();
-                let burst_n = if stream_mode { 1 } else { eng.configured_burst_n() };
-                if burst_n <= 1 {
-                    for step in 0..max_tokens {
-                        if state.stop_token_ids.contains(&cur_tok) {
-                            break;
-                        }
-                        gids.push(cur_tok);
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.scheduler.submit(ContinuousBatchRequest {
+                prompt_ids,
+                max_tokens,
+                sampling,
+                stream_mode,
+                use_spec,
+                use_cache,
+                tx,
+            });
+
+            let mut gen_ids = Vec::with_capacity(max_tokens);
+            let mut batch_size = 1usize;
+            let mut prefill_ms = 0.0f64;
+            let mut prefix_hit_toks = 0usize;
+            let mut dec_tps = 0.0f64;
+            let mut mean_spec_acc = 0.0f64;
+            let mut disp_used = 0u64;
+
+            for ev in rx {
+                match ev {
+                    BatchTokenEvent::Token(tok) => {
+                        gen_ids.push(tok);
                         if stream_mode {
-                            let piece = state.tokenizer.decode_token(cur_tok);
+                            let piece = state.tokenizer.decode_token(tok);
                             let chunk = json!({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -1478,54 +1735,41 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                                 "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": Value::Null}]
                             });
                             let frame = format!("data: {chunk}\n\n");
-                            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                                break;
+                            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err()
+                            {
+                                return;
                             }
-                        }
-                        if step + 1 >= max_tokens || pos >= eng.max_seq {
-                            break;
-                        }
-                        match eng.decode_step(cur_tok, pos) {
-                            Ok(next) => { cur_tok = next; pos += 1; }
-                            Err(_) => break,
                         }
                     }
-                } else if !state.stop_token_ids.contains(&cur_tok) && max_tokens > 0 {
-                    gids.push(cur_tok);
-                    while gids.len() < max_tokens && pos < eng.max_seq {
-                        let rem = (max_tokens - gids.len()).min(eng.max_seq - pos);
-                        let step_n = burst_n.min(rem);
-                        match eng.decode_burst_n(cur_tok, pos, step_n) {
-                            Ok(produced) => {
-                                let mut stopped = false;
-                                for tok in produced {
-                                    if state.stop_token_ids.contains(&tok) {
-                                        stopped = true;
-                                        break;
-                                    }
-                                    gids.push(tok);
-                                    cur_tok = tok;
-                                    pos += 1;
-                                    if gids.len() >= max_tokens || pos >= eng.max_seq {
-                                        stopped = true;
-                                        break;
-                                    }
-                                }
-                                if stopped {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
+                    BatchTokenEvent::Done {
+                        batch_size: bs,
+                        prefill_ms: pf,
+                        prefix_cache_hit_tokens: hit,
+                        decode_tok_s: tps,
+                        spec_mean_accepted: acc,
+                        dispatches: disp,
+                    } => {
+                        batch_size = bs;
+                        prefill_ms = pf;
+                        prefix_hit_toks = hit;
+                        dec_tps = tps;
+                        mean_spec_acc = acc;
+                        disp_used = disp;
+                        break;
+                    }
+                    BatchTokenEvent::Error(e) => {
+                        if !stream_mode {
+                            write_http(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "application/json",
+                                &json!({"error": e}).to_string(),
+                            );
                         }
+                        return;
                     }
                 }
-                let dec_s = t_dec.elapsed().as_secs_f64();
-                let decode_toks = gids.len().saturating_sub(1);
-                let tps = if dec_s > 0.0 && decode_toks > 0 { (decode_toks as f64) / dec_s } else { 0.0 };
-                (gids, pf_ms, hit_toks, tps, 0.0)
-            };
-            let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
-            drop(eng);
+            }
 
             if dec_tps > 0.0 {
                 *state.last_decode_tok_s.lock().expect("tps lock") = dec_tps;
@@ -1534,8 +1778,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 *state.last_spec_accepted.lock().expect("acc lock") = mean_spec_acc;
             }
             eprintln!(
-                "[onix-noble-qwen3-serve] prompt={prompt_len}t (hit={prefix_hit_toks}t, {prefill_ms:.1}ms) gen={}t ({dec_tps:.2} tok/s, spec_acc={mean_spec_acc:.2}) noble_dispatches={disp_used}",
-                gen_ids.len()
+                "[onix-noble-qwen3-serve] batch={batch_size} prompt={prompt_len}t (hit={prefix_hit_toks}t, {prefill_ms:.1}ms) gen={}t ({dec_tps:.2} tok/s, spec_acc={mean_spec_acc:.2}, temp={:.2}) noble_dispatches={disp_used}",
+                gen_ids.len(),
+                sampling.temperature
             );
 
             if stream_mode {
@@ -1569,6 +1814,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "npkg_v3_blake3": state.attestation.npkg_v3_blake3,
                         "nfat_v3_blake3": state.attestation.nfat_v3_blake3,
                         "noble_shader_dispatches": disp_used,
+                        "batch_size": batch_size,
+                        "temperature": sampling.temperature,
+                        "top_p": sampling.top_p,
+                        "top_k": sampling.top_k,
+                        "seed": sampling.seed,
                         "prefill_ms": (prefill_ms * 10.0).round() / 10.0,
                         "prefix_cache_hit_tokens": prefix_hit_toks,
                         "decode_tok_s": (dec_tps * 100.0).round() / 100.0,
@@ -2028,6 +2278,7 @@ fn main() -> Result<(), String> {
         artifact_source,
         model_id,
         device_name,
+        max_seq,
         model_config,
         draft_config,
         stop_token_ids,
@@ -2040,10 +2291,14 @@ fn main() -> Result<(), String> {
         tokenizer,
         engine: Mutex::new(engine),
         draft_engine: draft_engine_opt.map(Mutex::new),
+        scheduler: BatchScheduler::new(),
+        req_counter: AtomicU64::new(1),
         suffix_spec_enabled,
         last_decode_tok_s: Mutex::new(0.0),
         last_spec_accepted: Mutex::new(0.0),
     });
+    let sched_state = Arc::clone(&state);
+    std::thread::spawn(move || run_batch_scheduler_loop(sched_state));
     let listener = TcpListener::bind(&bind).map_err(|e| format!("bind {bind}: {e}"))?;
     for stream in listener.incoming().flatten() {
         let _ = stream.set_nodelay(true);
