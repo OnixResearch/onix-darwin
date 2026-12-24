@@ -28,10 +28,13 @@ use crate::admit::{
     NobleAdmissionAttestation,
 };
 use crate::noble_store::{
-    compose_custom_fn_chain, load_noble_artifacts, read_verified_castore_envelope,
-    read_verified_castore_object_pair, verify_composed_fn_chain,
-    write_verified_castore_object_pair, ComposedFnChainSpec, NobleStoreDir,
+    compose_custom_fn_chain, extract_chunked_manifest_child_roots, ingest_model_into_noble_store,
+    list_verified_model_slots, load_noble_artifacts, load_verified_noble_store,
+    publish_noble_index_entries, read_verified_castore_envelope,
+    read_verified_castore_object_pair, resolve_verified_model_slot, verify_composed_fn_chain,
+    write_verified_castore_object_pair, ComposedFnChainSpec, NobleModelStoreStatus, NobleStoreDir,
     NobleStoreFnFusionNode, NobleStoreFnNode, NobleUniversalGpuStoreManifest,
+    UNIVERSAL_GPU_SLOT_ID,
 };
 use crate::qwen3::{
     BatchTokenEvent, ContinuousBatchRequest, ModelConfig, NobleQwen3Engine, SamplingParams,
@@ -73,6 +76,7 @@ struct AppState {
     device_name: String,
     max_seq: usize,
     model_config: ModelConfig,
+    model_weights_store: Option<NobleModelStoreStatus>,
     draft_config: Option<ModelConfig>,
     stop_token_ids: Vec<u32>,
     attestation: NobleAdmissionAttestation,
@@ -453,24 +457,28 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
     match (method, path) {
         ("GET", "/health") | ("GET", "/noble/attestation") => {
-            let (toks, disps, rc_entries, rc_hits, rc_hit_toks) = {
+            let (toks, disps, rc_entries, rc_hits, rc_hit_toks, rc_ca_hits, rc_ca_rej) = {
                 let eng = state.engine.lock().expect("engine lock");
                 let (e, h, ht) = eng.radix_cache_stats();
+                let (cah, carej) = eng.radix_cache_castore_stats();
                 (
                     eng.total_tokens.load(Ordering::Relaxed),
                     eng.total_noble_dispatches.load(Ordering::Relaxed),
                     e,
                     h,
                     ht,
+                    cah,
+                    carej,
                 )
             };
             let last_tps = *state.last_decode_tok_s.lock().expect("tps lock");
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 + 81x3=243 Universal GPU Shaders [81 SPIR-V + 81 Apple Metal 3.1 + 81 Blackwell PTX 8.8], Wave 23 Parallel MoE Routers [arch 31/81 v2] + 2-Row High-ILP Batched MoE [arch 63/82 v2] + SRAM-Cached WKV7 [arch 84 v3] + Fused RWKV7 LN+TokenShift [arch 85] + 16-Tok BF16 GEMM [arch 86] + Q4 Fused ReLU^2 + CoopMat [arch 53 v4 + 69 v3])",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 [Code + Proofs + Model Weights + Castore Radix KV] + 81x3=243 Universal GPU Shaders, Wave 25 arch 53 v10 + arch 69 v7b + arch 86 BF16 CoopMat + arch 56 v2 MLA)",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
+                "model_weights_store": state.model_weights_store,
                 "draft_model_config": state.draft_config,
                 "vulkan_device": state.device_name,
                 "attestation": state.attestation,
@@ -487,7 +495,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "sampling_supported": true,
                     "radix_kv_entries": rc_entries,
                     "radix_kv_hits": rc_hits,
-                    "radix_kv_hit_tokens": rc_hit_toks
+                    "radix_kv_hit_tokens": rc_hit_toks,
+                    "radix_kv_castore_verified": true,
+                    "radix_kv_castore_hits": rc_ca_hits,
+                    "radix_kv_castore_tamper_rejections": rc_ca_rej
                 }
             });
             write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
@@ -512,6 +523,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let payload = json!({
                 "status": "ok",
                 "noble_store": state.attestation.noble_store,
+                "model_weights_store": state.model_weights_store,
+                "radix_kv_castore_verified": true,
                 "spirv_shaders_admitted": state.attestation.shaders.len(),
                 "metal_shaders_admitted": state.attestation.metal_shaders_admitted,
                 "ptx_shaders_admitted": state.attestation.ptx_shaders_admitted,
@@ -523,6 +536,34 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 "gpu_vcgen_lean_cert_blake3": state.attestation.gpu_vcgen_lean_cert_blake3,
             });
             write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
+        }
+        ("GET", "/v1/noble/store/slots") => {
+            let model_slots = list_verified_model_slots(state.artifact_source.path());
+            match model_slots {
+                Ok(slots) => {
+                    let payload = json!({
+                        "status": "ok",
+                        "store_path": state.artifact_source.display_path(),
+                        "universal_gpu_slot_id": UNIVERSAL_GPU_SLOT_ID,
+                        "manifest_blake3": state.attestation.noble_store.manifest_blake3,
+                        "index_contracts_verified": state.attestation.noble_store.index_contracts_verified,
+                        "index_by_key_verified": state.attestation.noble_store.index_by_key_verified,
+                        "index_recipes_verified": state.attestation.noble_store.index_recipes_verified,
+                        "index_slots_verified": state.attestation.noble_store.index_slots_verified,
+                        "index_outputs_verified": state.attestation.noble_store.index_outputs_verified,
+                        "active_model_weights_store": state.model_weights_store,
+                        "model_slots_count": slots.len(),
+                        "model_slots": slots,
+                    });
+                    write_http(&mut stream, "200 OK", "application/json", &payload.to_string());
+                }
+                Err(e) => write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    &json!({"status": "error", "fail_closed": true, "error": e}).to_string(),
+                ),
+            }
         }
         ("GET", "/v1/noble/fn-chains") => {
             let active_tips = {
@@ -916,9 +957,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/v1/noble/store/sync-from") => {
-            // Wave 15D P2P Content-Addressed Noble Store Delta Sync:
-            // Pulls peer's manifest, checks local verified castore envelopes, downloads ONLY missing
-            // 64-hex objects, and proves >99% castore deduplication across fleet nodes!
             let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
             let Some(peer_url) = req_json["peer_url"].as_str() else {
                 write_http(
@@ -934,144 +972,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             } else {
                 state.artifact_source.path().to_path_buf()
             };
-            let t_sync = Instant::now();
-            let (st_code, manifest_raw) =
-                match http_request_peer(peer_url, "GET", "/v1/noble/store/manifest", None) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        write_http(
-                            &mut stream,
-                            "502 Bad Gateway",
-                            "application/json",
-                            &json!({"synced": false, "error": e}).to_string(),
-                        );
-                        return;
-                    }
-                };
-            if st_code != 200 {
-                write_http(
+            match sync_noble_store_from_peer(peer_url, &local_store_dir) {
+                Ok(resp) => write_http(&mut stream, "200 OK", "application/json", &resp.to_string()),
+                Err((status, err)) => write_http(
                     &mut stream,
-                    "502 Bad Gateway",
+                    status,
                     "application/json",
-                    &json!({"synced": false, "error": format!("peer manifest HTTP {st_code}")})
+                    &json!({"synced": false, "fail_closed": status == "403 Forbidden", "error": err})
                         .to_string(),
-                );
-                return;
+                ),
             }
-            let peer_manifest: NobleUniversalGpuStoreManifest =
-                match serde_json::from_slice(&manifest_raw) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        write_http(
-                            &mut stream,
-                            "403 Forbidden",
-                            "application/json",
-                            &json!({"synced": false, "fail_closed": true, "error": format!("invalid peer manifest: {e}")}).to_string(),
-                        );
-                        return;
-                    }
-                };
-            let mut roots: Vec<String> = Vec::new();
-            for a in peer_manifest.artifacts.values() {
-                roots.push(a.castore_root.clone());
-            }
-            for f in peer_manifest.fn_catalog.values() {
-                roots.push(f.castore_root.clone());
-            }
-            for c in peer_manifest.fn_chains.values() {
-                roots.push(c.castore_root.clone());
-            }
-            roots.sort();
-            roots.dedup();
-
-            let mut reused_dedup = 0usize;
-            let mut fetched_new = 0usize;
-            let mut bytes_fetched = 0usize;
-            for root_name in &roots {
-                if read_verified_castore_envelope(&local_store_dir, root_name).is_ok() {
-                    reused_dedup += 1;
-                    continue;
-                }
-                let Some(hex64) = root_name.strip_prefix("mantle/castore/") else {
-                    continue;
-                };
-                let obj_path = format!("/v1/noble/store/objects/{hex64}");
-                let (ost, obody) = match http_request_peer(peer_url, "GET", &obj_path, None) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        write_http(
-                            &mut stream,
-                            "502 Bad Gateway",
-                            "application/json",
-                            &json!({"synced": false, "error": e}).to_string(),
-                        );
-                        return;
-                    }
-                };
-                if ost != 200 {
-                    write_http(
-                        &mut stream,
-                        "502 Bad Gateway",
-                        "application/json",
-                        &json!({"synced": false, "error": format!("peer object {hex64} HTTP {ost}")}).to_string(),
-                    );
-                    return;
-                }
-                let oj: Value = serde_json::from_slice(&obody).unwrap_or_else(|_| json!({}));
-                let (Some(nh), Some(ch)) = (
-                    oj["node_postcard_hex"].as_str(),
-                    oj["content_hex"].as_str(),
-                ) else {
-                    write_http(
-                        &mut stream,
-                        "403 Forbidden",
-                        "application/json",
-                        r#"{"synced":false,"fail_closed":true,"error":"peer object missing hex fields"}"#,
-                    );
-                    return;
-                };
-                let (Ok(nb), Ok(cb)) = (decode_hex(nh), decode_hex(ch)) else {
-                    write_http(
-                        &mut stream,
-                        "403 Forbidden",
-                        "application/json",
-                        r#"{"synced":false,"fail_closed":true,"error":"peer object invalid hex"}"#,
-                    );
-                    return;
-                };
-                if let Err(e) =
-                    write_verified_castore_object_pair(&local_store_dir, hex64, &nb, &cb)
-                {
-                    write_http(
-                        &mut stream,
-                        "403 Forbidden",
-                        "application/json",
-                        &json!({"synced": false, "fail_closed": true, "error": e}).to_string(),
-                    );
-                    return;
-                }
-                bytes_fetched += nb.len() + cb.len();
-                fetched_new += 1;
-            }
-            let total_objs = roots.len();
-            let dedup_pct = if total_objs > 0 {
-                (reused_dedup as f64) * 100.0 / (total_objs as f64)
-            } else {
-                0.0
-            };
-            let resp = json!({
-                "synced": true,
-                "peer_url": peer_url,
-                "peer_manifest_blake3": peer_manifest.manifest_blake3,
-                "target_store_dir": local_store_dir.display().to_string(),
-                "total_objects_checked": total_objs,
-                "objects_reused_dedup": reused_dedup,
-                "objects_fetched_new": fetched_new,
-                "bytes_fetched": bytes_fetched,
-                "dedup_ratio_pct": (dedup_pct * 100.0).round() / 100.0,
-                "sync_ms": (t_sync.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
-            });
-            write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
         }
         ("POST", "/v1/noble/store/verify") => {
             match load_noble_artifacts(&state.artifact_source) {
@@ -1847,9 +1757,180 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     }
 }
 
+fn sync_noble_store_from_peer(
+    peer_url: &str,
+    local_store_dir: &std::path::Path,
+) -> Result<Value, (&'static str, String)> {
+    let t_sync = Instant::now();
+    let (st_code, manifest_raw) = http_request_peer(peer_url, "GET", "/v1/noble/store/manifest", None)
+        .map_err(|e| ("502 Bad Gateway", e))?;
+    if st_code != 200 {
+        return Err(("502 Bad Gateway", format!("peer manifest HTTP {st_code}")));
+    }
+    let peer_manifest: NobleUniversalGpuStoreManifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| ("403 Forbidden", format!("invalid peer manifest: {e}")))?;
+
+    let fetch_one = |root_name: &str,
+                         reused: &mut usize,
+                         fetched: &mut usize,
+                         bytes: &mut usize|
+     -> Result<(), (&'static str, String)> {
+        if read_verified_castore_envelope(local_store_dir, root_name).is_ok() {
+            *reused += 1;
+            return Ok(());
+        }
+        let Some(hex64) = root_name.strip_prefix("mantle/castore/") else {
+            return Err(("403 Forbidden", format!("invalid castore root `{root_name}`")));
+        };
+        let obj_path = format!("/v1/noble/store/objects/{hex64}");
+        let (ost, obody) = http_request_peer(peer_url, "GET", &obj_path, None)
+            .map_err(|e| ("502 Bad Gateway", e))?;
+        if ost != 200 {
+            return Err(("502 Bad Gateway", format!("peer object {hex64} HTTP {ost}")));
+        }
+        let oj: Value = serde_json::from_slice(&obody)
+            .map_err(|e| ("403 Forbidden", format!("parse peer object {hex64}: {e}")))?;
+        let (Some(nh), Some(ch)) = (oj["node_postcard_hex"].as_str(), oj["content_hex"].as_str())
+        else {
+            return Err(("403 Forbidden", "peer object missing hex fields".to_string()));
+        };
+        let (Ok(nb), Ok(cb)) = (decode_hex(nh), decode_hex(ch)) else {
+            return Err(("403 Forbidden", "peer object invalid hex".to_string()));
+        };
+        write_verified_castore_object_pair(local_store_dir, hex64, &nb, &cb)
+            .map_err(|e| ("403 Forbidden", e))?;
+        *bytes += nb.len() + cb.len();
+        *fetched += 1;
+        Ok(())
+    };
+
+    let mut roots: Vec<String> = Vec::new();
+    for a in peer_manifest.artifacts.values() {
+        roots.push(a.castore_root.clone());
+    }
+    for f in peer_manifest.fn_catalog.values() {
+        roots.push(f.castore_root.clone());
+    }
+    for c in peer_manifest.fn_chains.values() {
+        roots.push(c.castore_root.clone());
+    }
+    roots.sort();
+    roots.dedup();
+
+    let mut reused_dedup = 0usize;
+    let mut fetched_new = 0usize;
+    let mut bytes_fetched = 0usize;
+    for root_name in &roots {
+        fetch_one(root_name, &mut reused_dedup, &mut fetched_new, &mut bytes_fetched)?;
+    }
+
+    // Pull all child chunk castore envelopes referenced by chunked artifacts (e.g. 36 base_checkpoint chunks).
+    let child_roots = extract_chunked_manifest_child_roots(local_store_dir, &peer_manifest)
+        .map_err(|e| ("403 Forbidden", e))?;
+    for croot in &child_roots {
+        fetch_one(croot, &mut reused_dedup, &mut fetched_new, &mut bytes_fetched)?;
+    }
+
+    // Write manifest + populate noble-index/{contracts,by-key,recipes,slots,active-meta} + mantle/outputs
+    // and run full hostile-store roundtrip verification before declaring sync complete!
+    let manifest_path = local_store_dir.join("noble_store_manifest.json");
+    std::fs::create_dir_all(local_store_dir)
+        .map_err(|e| ("500 Internal Server Error", format!("mkdir store: {e}")))?;
+    let tmp_m = manifest_path.with_extension("json.tmp");
+    std::fs::write(&tmp_m, &manifest_raw)
+        .and_then(|()| std::fs::rename(&tmp_m, &manifest_path))
+        .map_err(|e| ("500 Internal Server Error", format!("write manifest: {e}")))?;
+    let total_logical: u64 = peer_manifest.artifacts.values().map(|a| a.byte_len).sum::<u64>()
+        + peer_manifest.fn_catalog.values().map(|f| f.byte_len).sum::<u64>()
+        + peer_manifest.fn_chains.values().map(|c| c.byte_len).sum::<u64>();
+    publish_noble_index_entries(local_store_dir, &peer_manifest, total_logical)
+        .map_err(|e| ("500 Internal Server Error", e))?;
+    let verified = load_verified_noble_store(local_store_dir).map_err(|e| ("403 Forbidden", e))?;
+
+    let total_objs = roots.len() + child_roots.len();
+    let dedup_pct = if total_objs > 0 {
+        (reused_dedup as f64) * 100.0 / (total_objs as f64)
+    } else {
+        0.0
+    };
+    Ok(json!({
+        "synced": true,
+        "hostile_store_verified": verified.store_status.hostile_store_verified,
+        "peer_url": peer_url,
+        "peer_manifest_blake3": peer_manifest.manifest_blake3,
+        "target_store_dir": local_store_dir.display().to_string(),
+        "total_objects_checked": total_objs,
+        "castore_envelopes_verified": verified.store_status.castore_envelopes_verified,
+        "index_contracts_verified": verified.store_status.index_contracts_verified,
+        "index_by_key_verified": verified.store_status.index_by_key_verified,
+        "index_slots_verified": verified.store_status.index_slots_verified,
+        "objects_reused_dedup": reused_dedup,
+        "objects_fetched_new": fetched_new,
+        "bytes_fetched": bytes_fetched,
+        "dedup_ratio_pct": (dedup_pct * 100.0).round() / 100.0,
+        "sync_ms": (t_sync.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+    }))
+}
+
 fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("ingest-model") {
+        let mut store_dir = PathBuf::from("/var/lib/noble-store");
+        let mut model_id: Option<String> = None;
+        let mut model_dir: Option<PathBuf> = None;
+        let mut hardlink = false;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--noble-store-dir" => { j += 1; store_dir = PathBuf::from(&args[j]); }
+                "--model-id" => { j += 1; model_id = Some(args[j].clone()); }
+                "--model-dir" => { j += 1; model_dir = Some(PathBuf::from(&args[j])); }
+                "--hardlink" => { hardlink = true; }
+                other => return Err(format!("unknown ingest-model arg: {other}")),
+            }
+            j += 1;
+        }
+        let mid = model_id.ok_or("ingest-model requires --model-id <id>")?;
+        let mdir = model_dir.ok_or("ingest-model requires --model-dir <dir>")?;
+        let t0 = Instant::now();
+        let slot = ingest_model_into_noble_store(&store_dir, &mid, &mdir, hardlink)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ingested": true,
+                "hardlink": hardlink,
+                "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                "slot": slot,
+            }))
+            .map_err(|e| format!("serialize ingest receipt: {e}"))?
+        );
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("sync-store") {
+        let mut store_dir = PathBuf::from("/var/lib/noble-store");
+        let mut peer_url: Option<String> = None;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--noble-store-dir" => { j += 1; store_dir = PathBuf::from(&args[j]); }
+                "--from" => { j += 1; peer_url = Some(args[j].clone()); }
+                other => return Err(format!("unknown sync-store arg: {other}")),
+            }
+            j += 1;
+        }
+        let peer = peer_url.ok_or("sync-store requires --from <http://host:port>")?;
+        let resp = sync_noble_store_from_peer(&peer, &store_dir).map_err(|(s, e)| format!("{s}: {e}"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp)
+                .map_err(|e| format!("serialize sync receipt: {e}"))?
+        );
+        return Ok(());
+    }
+
     let mut noble_store_dir = PathBuf::from("/var/lib/noble-store");
     let mut model_dir = PathBuf::from("/nix/store/7ycvwdnzvlar60l66sw8i9dms4czkcl9-mlx-review-assets/model");
+    let mut noble_model_id: Option<String> = None;
     let mut draft_model_dir: Option<PathBuf> = None;
     let mut tokenizer_path: Option<PathBuf> = None;
     let mut bind = "127.0.0.1:13306".to_string();
@@ -1874,11 +1955,11 @@ fn main() -> Result<(), String> {
     let mut prefill_peer: Option<String> = None;
     let mut disagg_min_tokens = 256usize;
 
-    let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--noble-store-dir" => { i += 1; noble_store_dir = PathBuf::from(&args[i]); }
+            "--noble-model" => { i += 1; noble_model_id = Some(args[i].clone()); }
             "--backend" => { i += 1; backend_kind = GpuBackendKind::parse(&args[i])?; }
             "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
             "--draft-model-dir" => { i += 1; draft_model_dir = Some(PathBuf::from(&args[i])); }
@@ -1991,22 +2072,54 @@ fn main() -> Result<(), String> {
         admitted.attestation.amx_wx_xnor_1bit_max_abs_err,
     );
 
-    let tok_file = tokenizer_path.unwrap_or_else(|| model_dir.join("tokenizer.json"));
-    eprintln!(
-        "[onix-noble-qwen3-serve] Step 2/3: Loading BPE tokenizer ({}) & target model ({}) into GPU...",
-        tok_file.display(),
-        model_dir.display()
-    );
-    let tokenizer = BpeTokenizer::from_file(&tok_file)?;
-    let mut engine = NobleQwen3Engine::load(
-        &model_dir,
-        &admitted,
-        backend_kind,
-        max_seq,
-        kv_quant_q4,
-        moe_expert_quant_q2,
-        kv_cache_dir.clone(),
-    )?;
+    let (tokenizer, mut engine, model_weights_store) = if let Some(ref store_model_id) = noble_model_id {
+        eprintln!(
+            "[onix-noble-qwen3-serve] Step 2/3: Resolving & hostile-store-verifying model `{store_model_id}` from {} (parallel BLAKE3 shard verification)...",
+            artifact_source.display_path()
+        );
+        let verified_model = resolve_verified_model_slot(artifact_source.path(), store_model_id)?;
+        eprintln!(
+            "[onix-noble-qwen3-serve] WEIGHTS VERIFIED FROM NOBLE STORE: slot={} shards={} bytes={} manifest_b3={} verify={:.1}ms",
+            verified_model.status.slot_id,
+            verified_model.status.shards_verified,
+            verified_model.status.total_bytes_verified,
+            &verified_model.status.manifest_blake3[..16],
+            verified_model.status.verify_ms,
+        );
+        let tok = if let Some(ref tp) = tokenizer_path {
+            BpeTokenizer::from_file(tp)?
+        } else {
+            BpeTokenizer::from_bytes(&verified_model.tokenizer_bytes)?
+        };
+        let eng = NobleQwen3Engine::load_from_verified_noble_model(
+            &verified_model,
+            &admitted,
+            backend_kind,
+            max_seq,
+            kv_quant_q4,
+            moe_expert_quant_q2,
+            kv_cache_dir.clone(),
+        )?;
+        (tok, eng, Some(verified_model.status))
+    } else {
+        let tok_file = tokenizer_path.unwrap_or_else(|| model_dir.join("tokenizer.json"));
+        eprintln!(
+            "[onix-noble-qwen3-serve] Step 2/3: Loading BPE tokenizer ({}) & target model ({}) into GPU...",
+            tok_file.display(),
+            model_dir.display()
+        );
+        let tok = BpeTokenizer::from_file(&tok_file)?;
+        let eng = NobleQwen3Engine::load(
+            &model_dir,
+            &admitted,
+            backend_kind,
+            max_seq,
+            kv_quant_q4,
+            moe_expert_quant_q2,
+            kv_cache_dir.clone(),
+        )?;
+        (tok, eng, None)
+    };
     let device_name = engine.vk.device_name.clone();
     let backend_name = engine.vk.backend_name();
     let model_config = engine.config.clone();
@@ -2287,6 +2400,7 @@ fn main() -> Result<(), String> {
         device_name,
         max_seq,
         model_config,
+        model_weights_store,
         draft_config,
         stop_token_ids,
         attestation: admitted.attestation,

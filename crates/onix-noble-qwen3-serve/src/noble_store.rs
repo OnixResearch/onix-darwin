@@ -19,9 +19,11 @@
 //!   `NoStdLeanKernel` CIC + SP 800-208 LMS + `NFAT` v3 digest admission and cross-check every
 //!   standalone function blob byte-for-byte against the LMS-pinned `NFAT` v3 slices.
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +40,16 @@ const MANTLE_CASTORE_PREFIX: &str = "mantle/castore/";
 const MANTLE_CASTORE_NODE_MAGIC: [u8; 16] = *b"NOBLE-MANTLE-CN1";
 const MANTLE_CASTORE_NODE_LEN: usize = 59;
 const MANTLE_CHUNKED_MANIFEST_SCHEMA: &str = "noble-mantle-chunked-blob/v1";
+const KIND_ARTIFACT_BYTES: u8 = 2;
 const KIND_PROOF_MANIFEST: u8 = 5;
+pub const NOBLE_INDEX_CONTRACT_SCHEMA_V1: &str = "noble-index-contract/v1";
+pub const NOBLE_INDEX_BY_KEY_SCHEMA_V1: &str = "noble-index-by-key/v1";
+pub const NOBLE_INDEX_RECIPE_SCHEMA_V1: &str = "noble-index-recipe/v1";
+pub const NOBLE_INDEX_SLOT_SCHEMA_V1: &str = "noble-index-slot/v1";
+pub const NOBLE_MANTLE_OUTPUT_SCHEMA_V1: &str = "noble-mantle-output/v1";
+pub const UNIVERSAL_GPU_SLOT_ID: &str = "universal-gpu-v3";
+pub const NOBLE_MODEL_MANIFEST_SCHEMA_V1: &str = "noble-model-manifest/v1";
+pub const NOBLE_MODEL_SLOT_SCHEMA_V1: &str = "noble-model-slot/v1";
 
 /// Mandatory Native Content-Addressed Noble Store root directory.
 ///
@@ -215,6 +226,12 @@ pub struct NobleStoreStatus {
     pub fn_nodes_verified: usize,
     pub fn_chains_verified: usize,
     pub fn_fusions_verified: usize,
+    pub index_contracts_verified: usize,
+    pub index_by_key_verified: usize,
+    pub index_recipes_verified: usize,
+    pub index_slots_verified: usize,
+    pub index_outputs_verified: usize,
+    pub model_slots_verified: usize,
     pub total_logical_bytes: u64,
     pub spirv_slice_count: usize,
     pub metal_slice_count: usize,
@@ -998,6 +1015,8 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
     let fn_nodes_verified = fn_blobs.len();
     let fn_chains_verified = composed_chains.len();
     let fn_fusions_verified = manifest.fn_fusions.len();
+    let index_counts = verify_noble_index_entries(store_dir, &manifest)?;
+    let model_slots = list_verified_model_slots(store_dir)?;
     Ok(LoadedNobleArtifacts {
         store_status: NobleStoreStatus {
             mode: "native-noble-store".to_string(),
@@ -1012,6 +1031,12 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
             fn_nodes_verified,
             fn_chains_verified,
             fn_fusions_verified,
+            index_contracts_verified: index_counts.contracts,
+            index_by_key_verified: index_counts.by_key,
+            index_recipes_verified: index_counts.recipes,
+            index_slots_verified: index_counts.slots,
+            index_outputs_verified: index_counts.outputs,
+            model_slots_verified: model_slots.len(),
             total_logical_bytes,
             spirv_slice_count: manifest.spirv_slice_count,
             metal_slice_count: manifest.metal_slice_count,
@@ -1034,6 +1059,984 @@ pub fn load_verified_noble_store(store_dir: &Path) -> Result<LoadedNobleArtifact
 /// Load and hostile-store verify all artifacts from a Native Content-Addressed Noble Store.
 pub fn load_noble_artifacts(store_dir: &NobleStoreDir) -> Result<LoadedNobleArtifacts, String> {
     load_verified_noble_store(store_dir.path())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexContractRecord {
+    pub schema: String,
+    pub contract_blake3: String,
+    pub fn_id: String,
+    pub target: String,
+    pub arch_id: u32,
+    pub spirv_arch_id: u32,
+    pub entry_name: String,
+    pub castore_root: String,
+    pub fn_blake3: String,
+    pub byte_len: u64,
+    pub record_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexByKeyRecord {
+    pub schema: String,
+    pub key: String,
+    pub fn_id: String,
+    pub contract_blake3: String,
+    pub castore_root: String,
+    pub fn_blake3: String,
+    pub record_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexRecipeRecord {
+    pub schema: String,
+    pub recipe_id: String,
+    pub manifest_blake3: String,
+    pub npkg_blake3: String,
+    pub spirv_nfat_blake3: String,
+    pub metal_nfat_blake3: String,
+    pub ptx_nfat_blake3: String,
+    pub gpu_vcgen_lean_cert_blake3: String,
+    pub fn_nodes_total: usize,
+    pub fn_chains_total: usize,
+    pub fn_fusions_total: usize,
+    pub recipe_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexSlotRecord {
+    pub schema: String,
+    pub slot_id: String,
+    pub manifest_blake3: String,
+    pub recipe_blake3: String,
+    pub npkg_blake3: String,
+    pub spirv_nfat_blake3: String,
+    pub metal_nfat_blake3: String,
+    pub ptx_nfat_blake3: String,
+    pub slot_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleMantleOutputRecord {
+    pub schema: String,
+    pub output_id: String,
+    pub manifest_blake3: String,
+    pub recipe_blake3: String,
+    pub slot_blake3: String,
+    pub total_logical_bytes: u64,
+    pub output_blake3: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NobleIndexCounts {
+    pub contracts: usize,
+    pub by_key: usize,
+    pub recipes: usize,
+    pub slots: usize,
+    pub outputs: usize,
+}
+
+fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir `{}`: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("write `{}`: {e}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("rename `{}` -> `{}`: {e}", tmp.display(), path.display()))
+}
+
+fn compute_index_contract_blake3(r: &NobleIndexContractRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_CONTRACT_SCHEMA_V1);
+    hash_str_field(&mut h, &r.contract_blake3);
+    hash_str_field(&mut h, &r.fn_id);
+    hash_str_field(&mut h, &r.target);
+    h.update(&r.arch_id.to_le_bytes());
+    h.update(&r.spirv_arch_id.to_le_bytes());
+    hash_str_field(&mut h, &r.entry_name);
+    hash_str_field(&mut h, &r.castore_root);
+    hash_str_field(&mut h, &r.fn_blake3);
+    h.update(&r.byte_len.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_index_by_key_blake3(r: &NobleIndexByKeyRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_BY_KEY_SCHEMA_V1);
+    hash_str_field(&mut h, &r.key);
+    hash_str_field(&mut h, &r.fn_id);
+    hash_str_field(&mut h, &r.contract_blake3);
+    hash_str_field(&mut h, &r.castore_root);
+    hash_str_field(&mut h, &r.fn_blake3);
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_index_recipe_blake3(r: &NobleIndexRecipeRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_RECIPE_SCHEMA_V1);
+    hash_str_field(&mut h, &r.recipe_id);
+    hash_str_field(&mut h, &r.manifest_blake3);
+    hash_str_field(&mut h, &r.npkg_blake3);
+    hash_str_field(&mut h, &r.spirv_nfat_blake3);
+    hash_str_field(&mut h, &r.metal_nfat_blake3);
+    hash_str_field(&mut h, &r.ptx_nfat_blake3);
+    hash_str_field(&mut h, &r.gpu_vcgen_lean_cert_blake3);
+    h.update(&(r.fn_nodes_total as u64).to_le_bytes());
+    h.update(&(r.fn_chains_total as u64).to_le_bytes());
+    h.update(&(r.fn_fusions_total as u64).to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_index_slot_blake3(r: &NobleIndexSlotRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_SLOT_SCHEMA_V1);
+    hash_str_field(&mut h, &r.slot_id);
+    hash_str_field(&mut h, &r.manifest_blake3);
+    hash_str_field(&mut h, &r.recipe_blake3);
+    hash_str_field(&mut h, &r.npkg_blake3);
+    hash_str_field(&mut h, &r.spirv_nfat_blake3);
+    hash_str_field(&mut h, &r.metal_nfat_blake3);
+    hash_str_field(&mut h, &r.ptx_nfat_blake3);
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_mantle_output_blake3(r: &NobleMantleOutputRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_MANTLE_OUTPUT_SCHEMA_V1);
+    hash_str_field(&mut h, &r.output_id);
+    hash_str_field(&mut h, &r.manifest_blake3);
+    hash_str_field(&mut h, &r.recipe_blake3);
+    hash_str_field(&mut h, &r.slot_blake3);
+    h.update(&r.total_logical_bytes.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// Populate `noble-index/{contracts,by-key,recipes,slots,active-meta}` + `mantle/outputs/`
+/// from an already-verified `NobleUniversalGpuStoreManifest` (used by P2P `sync-store`).
+pub fn publish_noble_index_entries(
+    store_dir: &Path,
+    manifest: &NobleUniversalGpuStoreManifest,
+    total_logical_bytes: u64,
+) -> Result<(), String> {
+    let contracts_dir = store_dir.join("noble-index/contracts");
+    let by_key_dir = store_dir.join("noble-index/by-key");
+    let recipes_dir = store_dir.join("noble-index/recipes");
+    let slots_dir = store_dir.join("noble-index/slots");
+    let active_meta_dir = store_dir.join("noble-index/active-meta");
+    let outputs_dir = store_dir.join("mantle/outputs");
+
+    for fnode in manifest.fn_catalog.values() {
+        let mut crecord = NobleIndexContractRecord {
+            schema: NOBLE_INDEX_CONTRACT_SCHEMA_V1.to_string(),
+            contract_blake3: fnode.contract_blake3.clone(),
+            fn_id: fnode.fn_id.clone(),
+            target: fnode.target.clone(),
+            arch_id: fnode.arch_id,
+            spirv_arch_id: fnode.spirv_arch_id,
+            entry_name: fnode.entry_name.clone(),
+            castore_root: fnode.castore_root.clone(),
+            fn_blake3: fnode.fn_blake3.clone(),
+            byte_len: fnode.byte_len,
+            record_blake3: String::new(),
+        };
+        crecord.record_blake3 = compute_index_contract_blake3(&crecord);
+        let cbytes = serde_json::to_vec_pretty(&crecord)
+            .map_err(|e| format!("serialize contract: {e}"))?;
+        write_atomic_json(
+            &contracts_dir.join(format!("{}.json", crecord.contract_blake3)),
+            &cbytes,
+        )?;
+
+        let key = format!("fn::{}::arch{}", fnode.target, fnode.arch_id);
+        let mut krecord = NobleIndexByKeyRecord {
+            schema: NOBLE_INDEX_BY_KEY_SCHEMA_V1.to_string(),
+            key,
+            fn_id: fnode.fn_id.clone(),
+            contract_blake3: fnode.contract_blake3.clone(),
+            castore_root: fnode.castore_root.clone(),
+            fn_blake3: fnode.fn_blake3.clone(),
+            record_blake3: String::new(),
+        };
+        krecord.record_blake3 = compute_index_by_key_blake3(&krecord);
+        let kbytes = serde_json::to_vec_pretty(&krecord)
+            .map_err(|e| format!("serialize by-key: {e}"))?;
+        write_atomic_json(
+            &by_key_dir.join(format!("fn__{}__arch{}.json", fnode.target, fnode.arch_id)),
+            &kbytes,
+        )?;
+    }
+
+    let mut recipe = NobleIndexRecipeRecord {
+        schema: NOBLE_INDEX_RECIPE_SCHEMA_V1.to_string(),
+        recipe_id: UNIVERSAL_GPU_SLOT_ID.to_string(),
+        manifest_blake3: manifest.manifest_blake3.clone(),
+        npkg_blake3: manifest.npkg_blake3.clone(),
+        spirv_nfat_blake3: manifest.spirv_nfat_blake3.clone(),
+        metal_nfat_blake3: manifest.metal_nfat_blake3.clone(),
+        ptx_nfat_blake3: manifest.ptx_nfat_blake3.clone(),
+        gpu_vcgen_lean_cert_blake3: manifest.gpu_vcgen_lean_cert_blake3.clone(),
+        fn_nodes_total: manifest.fn_catalog.len(),
+        fn_chains_total: manifest.fn_chains.len(),
+        fn_fusions_total: manifest.fn_fusions.len(),
+        recipe_blake3: String::new(),
+    };
+    recipe.recipe_blake3 = compute_index_recipe_blake3(&recipe);
+    let rbytes =
+        serde_json::to_vec_pretty(&recipe).map_err(|e| format!("serialize recipe: {e}"))?;
+    write_atomic_json(&recipes_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &rbytes)?;
+
+    let mut slot = NobleIndexSlotRecord {
+        schema: NOBLE_INDEX_SLOT_SCHEMA_V1.to_string(),
+        slot_id: UNIVERSAL_GPU_SLOT_ID.to_string(),
+        manifest_blake3: manifest.manifest_blake3.clone(),
+        recipe_blake3: recipe.recipe_blake3.clone(),
+        npkg_blake3: manifest.npkg_blake3.clone(),
+        spirv_nfat_blake3: manifest.spirv_nfat_blake3.clone(),
+        metal_nfat_blake3: manifest.metal_nfat_blake3.clone(),
+        ptx_nfat_blake3: manifest.ptx_nfat_blake3.clone(),
+        slot_blake3: String::new(),
+    };
+    slot.slot_blake3 = compute_index_slot_blake3(&slot);
+    let sbytes = serde_json::to_vec_pretty(&slot).map_err(|e| format!("serialize slot: {e}"))?;
+    write_atomic_json(&slots_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &sbytes)?;
+    write_atomic_json(&active_meta_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &sbytes)?;
+
+    let mut output = NobleMantleOutputRecord {
+        schema: NOBLE_MANTLE_OUTPUT_SCHEMA_V1.to_string(),
+        output_id: UNIVERSAL_GPU_SLOT_ID.to_string(),
+        manifest_blake3: manifest.manifest_blake3.clone(),
+        recipe_blake3: recipe.recipe_blake3,
+        slot_blake3: slot.slot_blake3,
+        total_logical_bytes,
+        output_blake3: String::new(),
+    };
+    output.output_blake3 = compute_mantle_output_blake3(&output);
+    let obytes =
+        serde_json::to_vec_pretty(&output).map_err(|e| format!("serialize output: {e}"))?;
+    write_atomic_json(&outputs_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &obytes)?;
+    Ok(())
+}
+
+pub fn verify_noble_index_entries(
+    store_dir: &Path,
+    manifest: &NobleUniversalGpuStoreManifest,
+) -> Result<NobleIndexCounts, String> {
+    let slot_path = store_dir.join(format!("noble-index/slots/{UNIVERSAL_GPU_SLOT_ID}.json"));
+    if !slot_path.exists() {
+        return Err(format!(
+            "FAIL-CLOSED missing required noble-index slot `{}`",
+            slot_path.display()
+        ));
+    }
+    require_not_symlink(&slot_path)?;
+    let contracts_dir = store_dir.join("noble-index/contracts");
+    let by_key_dir = store_dir.join("noble-index/by-key");
+    let recipe_path = store_dir.join(format!("noble-index/recipes/{UNIVERSAL_GPU_SLOT_ID}.json"));
+    let active_meta_path =
+        store_dir.join(format!("noble-index/active-meta/{UNIVERSAL_GPU_SLOT_ID}.json"));
+    let output_path = store_dir.join(format!("mantle/outputs/{UNIVERSAL_GPU_SLOT_ID}.json"));
+
+    let mut counts = NobleIndexCounts::default();
+    for fnode in manifest.fn_catalog.values() {
+        let cpath = contracts_dir.join(format!("{}.json", fnode.contract_blake3));
+        require_not_symlink(&cpath)?;
+        let craw = fs::read(&cpath)
+            .map_err(|e| format!("FAIL-CLOSED read contract `{}`: {e}", cpath.display()))?;
+        let crecord: NobleIndexContractRecord = serde_json::from_slice(&craw)
+            .map_err(|e| format!("FAIL-CLOSED parse contract: {e}"))?;
+        if crecord.schema != NOBLE_INDEX_CONTRACT_SCHEMA_V1
+            || crecord.record_blake3 != compute_index_contract_blake3(&crecord)
+            || crecord.fn_id != fnode.fn_id
+            || crecord.castore_root != fnode.castore_root
+            || crecord.fn_blake3 != fnode.fn_blake3
+            || crecord.contract_blake3 != fnode.contract_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED noble-index contract `{}` digest/binding mismatch",
+                fnode.contract_blake3
+            ));
+        }
+        counts.contracts += 1;
+
+        let kpath = by_key_dir.join(format!("fn__{}__arch{}.json", fnode.target, fnode.arch_id));
+        require_not_symlink(&kpath)?;
+        let kraw = fs::read(&kpath)
+            .map_err(|e| format!("FAIL-CLOSED read by-key `{}`: {e}", kpath.display()))?;
+        let krecord: NobleIndexByKeyRecord = serde_json::from_slice(&kraw)
+            .map_err(|e| format!("FAIL-CLOSED parse by-key: {e}"))?;
+        let expected_key = format!("fn::{}::arch{}", fnode.target, fnode.arch_id);
+        if krecord.schema != NOBLE_INDEX_BY_KEY_SCHEMA_V1
+            || krecord.record_blake3 != compute_index_by_key_blake3(&krecord)
+            || krecord.key != expected_key
+            || krecord.fn_id != fnode.fn_id
+            || krecord.castore_root != fnode.castore_root
+            || krecord.fn_blake3 != fnode.fn_blake3
+            || krecord.contract_blake3 != fnode.contract_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED noble-index by-key `{expected_key}` digest/binding mismatch"
+            ));
+        }
+        counts.by_key += 1;
+    }
+
+    require_not_symlink(&recipe_path)?;
+    let rraw = fs::read(&recipe_path)
+        .map_err(|e| format!("FAIL-CLOSED read recipe `{}`: {e}", recipe_path.display()))?;
+    let recipe: NobleIndexRecipeRecord = serde_json::from_slice(&rraw)
+        .map_err(|e| format!("FAIL-CLOSED parse recipe: {e}"))?;
+    if recipe.schema != NOBLE_INDEX_RECIPE_SCHEMA_V1
+        || recipe.recipe_blake3 != compute_index_recipe_blake3(&recipe)
+        || recipe.manifest_blake3 != manifest.manifest_blake3
+        || recipe.npkg_blake3 != manifest.npkg_blake3
+        || recipe.spirv_nfat_blake3 != manifest.spirv_nfat_blake3
+        || recipe.metal_nfat_blake3 != manifest.metal_nfat_blake3
+        || recipe.ptx_nfat_blake3 != manifest.ptx_nfat_blake3
+        || recipe.fn_nodes_total != manifest.fn_catalog.len()
+    {
+        return Err("FAIL-CLOSED noble-index recipe digest/binding mismatch".to_string());
+    }
+    counts.recipes = 1;
+
+    let mut verified_slot_b3 = String::new();
+    for (label, path) in [("slot", &slot_path), ("active-meta", &active_meta_path)] {
+        require_not_symlink(path)?;
+        let sraw = fs::read(path)
+            .map_err(|e| format!("FAIL-CLOSED read {label} `{}`: {e}", path.display()))?;
+        let slot: NobleIndexSlotRecord = serde_json::from_slice(&sraw)
+            .map_err(|e| format!("FAIL-CLOSED parse {label}: {e}"))?;
+        if slot.schema != NOBLE_INDEX_SLOT_SCHEMA_V1
+            || slot.slot_blake3 != compute_index_slot_blake3(&slot)
+            || slot.manifest_blake3 != manifest.manifest_blake3
+            || slot.recipe_blake3 != recipe.recipe_blake3
+            || slot.npkg_blake3 != manifest.npkg_blake3
+        {
+            return Err(format!("FAIL-CLOSED noble-index {label} digest/binding mismatch"));
+        }
+        verified_slot_b3 = slot.slot_blake3;
+    }
+    counts.slots = 1;
+
+    require_not_symlink(&output_path)?;
+    let oraw = fs::read(&output_path)
+        .map_err(|e| format!("FAIL-CLOSED read output `{}`: {e}", output_path.display()))?;
+    let output: NobleMantleOutputRecord = serde_json::from_slice(&oraw)
+        .map_err(|e| format!("FAIL-CLOSED parse output: {e}"))?;
+    if output.schema != NOBLE_MANTLE_OUTPUT_SCHEMA_V1
+        || output.output_blake3 != compute_mantle_output_blake3(&output)
+        || output.manifest_blake3 != manifest.manifest_blake3
+        || output.recipe_blake3 != recipe.recipe_blake3
+        || output.slot_blake3 != verified_slot_b3
+    {
+        return Err("FAIL-CLOSED mantle/outputs digest/binding mismatch".to_string());
+    }
+    counts.outputs = 1;
+    Ok(counts)
+}
+
+/// Build a canonical 59-byte `NOBLE-MANTLE-CN1` castore node header + its 64-hex BLAKE3 root.
+pub fn build_castore_node_bytes(
+    kind_tag: u8,
+    byte_len: u64,
+    payload_b3: &[u8; 32],
+) -> (Vec<u8>, String) {
+    let mut node = Vec::with_capacity(MANTLE_CASTORE_NODE_LEN);
+    node.extend_from_slice(&MANTLE_CASTORE_NODE_MAGIC);
+    node.push(1);
+    node.push(kind_tag);
+    node.push(0);
+    node.extend_from_slice(&byte_len.to_le_bytes());
+    node.extend_from_slice(payload_b3);
+    let root_hex = blake3::hash(&node).to_hex().to_string();
+    (node, root_hex)
+}
+
+/// Atomically persist an in-memory payload as a verified `NOBLE-MANTLE-CN1` castore envelope,
+/// returning `("mantle/castore/<64-hex>", payload_blake3_hex)`.
+pub fn write_castore_envelope_bytes(
+    store_dir: &Path,
+    kind_tag: u8,
+    content: &[u8],
+) -> Result<(String, String), String> {
+    let payload_b3 = *blake3::hash(content).as_bytes();
+    let payload_hex = blake3::Hash::from_bytes(payload_b3).to_hex().to_string();
+    let (node_bytes, root_hex) =
+        build_castore_node_bytes(kind_tag, content.len() as u64, &payload_b3);
+    let _ = write_verified_castore_object_pair(store_dir, &root_hex, &node_bytes, content)?;
+    Ok((format!("{MANTLE_CASTORE_PREFIX}{root_hex}"), payload_hex))
+}
+
+fn stream_file_blake3(path: &Path) -> Result<(u64, [u8; 32]), String> {
+    let mut f = File::open(path).map_err(|e| format!("open `{}`: {e}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, *hasher.finalize().as_bytes()))
+}
+
+/// Verify a `mantle/castore/<64-hex>` envelope via streaming BLAKE3 (for multi-GiB model shards
+/// without buffering the entire file in RAM). Returns the verified path to `content`.
+pub fn verify_castore_envelope_streaming(
+    store_dir: &Path,
+    root_name: &str,
+    expected_kind: u8,
+    expected_byte_len: u64,
+    expected_payload_b3_hex: &str,
+) -> Result<PathBuf, String> {
+    let root_hex = root_name
+        .strip_prefix(MANTLE_CASTORE_PREFIX)
+        .ok_or_else(|| format!("FAIL-CLOSED invalid castore root `{root_name}`"))?;
+    if root_hex.len() != 64 || !root_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!("FAIL-CLOSED invalid 64-hex castore root `{root_name}`"));
+    }
+    let env_dir = store_dir.join("mantle/castore").join(root_hex);
+    require_not_symlink(&env_dir)?;
+    let mut entries = BTreeSet::new();
+    for ent in fs::read_dir(&env_dir)
+        .map_err(|e| format!("FAIL-CLOSED read_dir `{}`: {e}", env_dir.display()))?
+    {
+        let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if !entries.insert(fname) {
+            return Err(format!("FAIL-CLOSED duplicate entry in `{root_name}`"));
+        }
+    }
+    if entries.len() != 2 || !entries.contains("content") || !entries.contains("node.postcard") {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` must contain exactly {{content, node.postcard}}"
+        ));
+    }
+    let node_path = env_dir.join("node.postcard");
+    let content_path = env_dir.join("content");
+    require_not_symlink(&node_path)?;
+    require_not_symlink(&content_path)?;
+
+    let node_bytes = fs::read(&node_path)
+        .map_err(|e| format!("FAIL-CLOSED read `{}`: {e}", node_path.display()))?;
+    if blake3::hash(&node_bytes).to_hex().as_str() != root_hex {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node.postcard BLAKE3 mismatch"
+        ));
+    }
+    if node_bytes.len() != MANTLE_CASTORE_NODE_LEN
+        || node_bytes[0..16] != MANTLE_CASTORE_NODE_MAGIC
+        || node_bytes[16] != 1
+    {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` invalid NOBLE-MANTLE-CN1 framing"
+        ));
+    }
+    let kind_tag = node_bytes[17];
+    if kind_tag != expected_kind {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` kind {kind_tag} != {expected_kind}"
+        ));
+    }
+    let declared_size = u64::from_le_bytes(
+        node_bytes[19..27]
+            .try_into()
+            .map_err(|_| "size slice".to_string())?,
+    );
+    if declared_size != expected_byte_len {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node.size {declared_size} != manifest {expected_byte_len}"
+        ));
+    }
+    let declared_payload_b3: [u8; 32] = node_bytes[27..59]
+        .try_into()
+        .map_err(|_| "b3 slice".to_string())?;
+    let declared_hex = blake3::Hash::from_bytes(declared_payload_b3).to_hex().to_string();
+    if declared_hex != expected_payload_b3_hex {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` node payload BLAKE3 != manifest"
+        ));
+    }
+
+    let (actual_len, actual_b3) = stream_file_blake3(&content_path)?;
+    if actual_len != declared_size {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` content size {actual_len} != {declared_size}"
+        ));
+    }
+    if actual_b3 != declared_payload_b3 {
+        return Err(format!(
+            "FAIL-CLOSED castore `{root_name}` content BLAKE3 mismatch (tampered weight shard!)"
+        ));
+    }
+    Ok(content_path)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleModelFileRef {
+    pub name: String,
+    pub castore_root: String,
+    pub payload_blake3: String,
+    pub byte_len: u64,
+    pub payload_kind_tag: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleModelManifestV1 {
+    pub schema: String,
+    pub model_id: String,
+    pub config: NobleModelFileRef,
+    pub tokenizer: NobleModelFileRef,
+    pub safetensors_index: Option<NobleModelFileRef>,
+    pub shards: BTreeMap<String, NobleModelFileRef>,
+    pub total_bytes: u64,
+    pub manifest_blake3: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleModelSlotV1 {
+    pub schema: String,
+    pub slot_id: String,
+    pub model_id: String,
+    pub manifest_castore_root: String,
+    pub manifest_blake3: String,
+    pub shard_count: usize,
+    pub total_bytes: u64,
+    pub slot_blake3: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NobleModelStoreStatus {
+    pub weights_store_verified: bool,
+    pub model_id: String,
+    pub slot_id: String,
+    pub manifest_castore_root: String,
+    pub manifest_blake3: String,
+    pub shards_verified: usize,
+    pub total_bytes_verified: u64,
+    pub verify_ms: f64,
+}
+
+pub struct VerifiedNobleModelSource {
+    pub status: NobleModelStoreStatus,
+    pub config_bytes: Vec<u8>,
+    pub tokenizer_bytes: Vec<u8>,
+    pub shard_paths: Vec<(String, PathBuf)>,
+}
+
+pub fn model_slot_id(model_id: &str) -> String {
+    let mut slug = String::with_capacity(model_id.len() + 8);
+    slug.push_str("model__");
+    for ch in model_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' || ch == '_' {
+            slug.push(ch);
+        } else {
+            slug.push_str("__");
+        }
+    }
+    slug
+}
+
+fn hash_model_file_ref(h: &mut blake3::Hasher, r: &NobleModelFileRef) {
+    hash_str_field(h, &r.name);
+    hash_str_field(h, &r.castore_root);
+    hash_str_field(h, &r.payload_blake3);
+    h.update(&r.byte_len.to_le_bytes());
+    h.update(&[r.payload_kind_tag]);
+}
+
+fn compute_model_manifest_blake3(m: &NobleModelManifestV1) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_MODEL_MANIFEST_SCHEMA_V1);
+    hash_str_field(&mut h, &m.model_id);
+    hash_model_file_ref(&mut h, &m.config);
+    hash_model_file_ref(&mut h, &m.tokenizer);
+    match &m.safetensors_index {
+        Some(idx) => {
+            h.update(&[1u8]);
+            hash_model_file_ref(&mut h, idx);
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.update(&(m.shards.len() as u64).to_le_bytes());
+    for (k, v) in &m.shards {
+        hash_str_field(&mut h, k);
+        hash_model_file_ref(&mut h, v);
+    }
+    h.update(&m.total_bytes.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_model_slot_blake3(s: &NobleModelSlotV1) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_MODEL_SLOT_SCHEMA_V1);
+    hash_str_field(&mut h, &s.slot_id);
+    hash_str_field(&mut h, &s.model_id);
+    hash_str_field(&mut h, &s.manifest_castore_root);
+    hash_str_field(&mut h, &s.manifest_blake3);
+    h.update(&(s.shard_count as u64).to_le_bytes());
+    h.update(&s.total_bytes.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn ingest_large_file_to_castore(
+    store_dir: &Path,
+    name: &str,
+    src_path: &Path,
+    hardlink: bool,
+) -> Result<NobleModelFileRef, String> {
+    let (byte_len, payload_b3) = stream_file_blake3(src_path)?;
+    let payload_hex = blake3::Hash::from_bytes(payload_b3).to_hex().to_string();
+    let (node_bytes, root_hex) = build_castore_node_bytes(KIND_ARTIFACT_BYTES, byte_len, &payload_b3);
+    let env_dir = store_dir.join("mantle/castore").join(&root_hex);
+    let node_path = env_dir.join("node.postcard");
+    let content_path = env_dir.join("content");
+
+    if !(node_path.is_file() && content_path.is_file()) {
+        fs::create_dir_all(&env_dir)
+            .map_err(|e| format!("mkdir `{}`: {e}", env_dir.display()))?;
+        let tmp_node = env_dir.join(format!("node.postcard.tmp.{}", std::process::id()));
+        fs::write(&tmp_node, &node_bytes)
+            .map_err(|e| format!("write `{}`: {e}", tmp_node.display()))?;
+        fs::rename(&tmp_node, &node_path)
+            .map_err(|e| format!("rename node.postcard: {e}"))?;
+
+        let allow_hardlink = hardlink && !src_path.starts_with("/nix/store");
+        let tmp_content = env_dir.join(format!("content.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_content);
+        let linked = if allow_hardlink {
+            fs::hard_link(src_path, &tmp_content).is_ok()
+        } else {
+            false
+        };
+        if !linked {
+            fs::copy(src_path, &tmp_content)
+                .map_err(|e| format!("copy `{}` -> castore: {e}", src_path.display()))?;
+        }
+        fs::rename(&tmp_content, &content_path)
+            .map_err(|e| format!("rename castore content: {e}"))?;
+    }
+
+    Ok(NobleModelFileRef {
+        name: name.to_string(),
+        castore_root: format!("{MANTLE_CASTORE_PREFIX}{root_hex}"),
+        payload_blake3: payload_hex,
+        byte_len,
+        payload_kind_tag: KIND_ARTIFACT_BYTES,
+    })
+}
+
+/// Ingest a complete model directory (`config.json`, `tokenizer.json`, optional
+/// `model.safetensors.index.json`, and all safetensors shards) into `MantleFsStore`
+/// `mantle/castore/` envelopes + self-authenticating `noble-model-manifest/v1` +
+/// atomic `noble-index/slots/model__*.json` slot pointer.
+pub fn ingest_model_into_noble_store(
+    store_dir: &Path,
+    model_id: &str,
+    model_dir: &Path,
+    hardlink: bool,
+) -> Result<NobleModelSlotV1, String> {
+    let config_bytes = fs::read(model_dir.join("config.json"))
+        .map_err(|e| format!("read config.json in `{}`: {e}", model_dir.display()))?;
+    let tokenizer_bytes = fs::read(model_dir.join("tokenizer.json"))
+        .map_err(|e| format!("read tokenizer.json in `{}`: {e}", model_dir.display()))?;
+
+    let (cfg_root, cfg_b3) =
+        write_castore_envelope_bytes(store_dir, KIND_ARTIFACT_BYTES, &config_bytes)?;
+    let config_ref = NobleModelFileRef {
+        name: "config.json".to_string(),
+        castore_root: cfg_root,
+        payload_blake3: cfg_b3,
+        byte_len: config_bytes.len() as u64,
+        payload_kind_tag: KIND_ARTIFACT_BYTES,
+    };
+    let (tok_root, tok_b3) =
+        write_castore_envelope_bytes(store_dir, KIND_ARTIFACT_BYTES, &tokenizer_bytes)?;
+    let tokenizer_ref = NobleModelFileRef {
+        name: "tokenizer.json".to_string(),
+        castore_root: tok_root,
+        payload_blake3: tok_b3,
+        byte_len: tokenizer_bytes.len() as u64,
+        payload_kind_tag: KIND_ARTIFACT_BYTES,
+    };
+
+    let idx_path = model_dir.join("model.safetensors.index.json");
+    let (safetensors_index, shard_names): (Option<NobleModelFileRef>, Vec<String>) =
+        if idx_path.is_file() {
+            let idx_bytes = fs::read(&idx_path)
+                .map_err(|e| format!("read `{}`: {e}", idx_path.display()))?;
+            let val: serde_json::Value = serde_json::from_slice(&idx_bytes)
+                .map_err(|e| format!("parse model.safetensors.index.json: {e}"))?;
+            let wm = val["weight_map"]
+                .as_object()
+                .ok_or("model.safetensors.index.json missing weight_map")?;
+            let mut set = BTreeSet::new();
+            for v in wm.values() {
+                if let Some(s) = v.as_str() {
+                    set.insert(s.to_string());
+                }
+            }
+            if set.is_empty() {
+                return Err("model.safetensors.index.json has empty weight_map".into());
+            }
+            let (idx_root, idx_b3) =
+                write_castore_envelope_bytes(store_dir, KIND_ARTIFACT_BYTES, &idx_bytes)?;
+            let idx_ref = NobleModelFileRef {
+                name: "model.safetensors.index.json".to_string(),
+                castore_root: idx_root,
+                payload_blake3: idx_b3,
+                byte_len: idx_bytes.len() as u64,
+                payload_kind_tag: KIND_ARTIFACT_BYTES,
+            };
+            (Some(idx_ref), set.into_iter().collect())
+        } else {
+            (None, vec!["model.safetensors".to_string()])
+        };
+
+    // Hash and ingest shards in parallel across threads (saturates M2 Ultra NVMe + NEON).
+    let shard_results: Vec<Result<NobleModelFileRef, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = shard_names
+            .iter()
+            .map(|sname| {
+                let spath = model_dir.join(sname);
+                s.spawn(move || ingest_large_file_to_castore(store_dir, sname, &spath, hardlink))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "shard ingest thread panicked".to_string())?)
+            .collect()
+    });
+
+    let mut shards = BTreeMap::new();
+    let mut total_bytes = config_ref.byte_len + tokenizer_ref.byte_len;
+    if let Some(ref idx) = safetensors_index {
+        total_bytes = total_bytes.saturating_add(idx.byte_len);
+    }
+    for res in shard_results {
+        let sref = res?;
+        total_bytes = total_bytes.saturating_add(sref.byte_len);
+        shards.insert(sref.name.clone(), sref);
+    }
+
+    let mut manifest = NobleModelManifestV1 {
+        schema: NOBLE_MODEL_MANIFEST_SCHEMA_V1.to_string(),
+        model_id: model_id.to_string(),
+        config: config_ref,
+        tokenizer: tokenizer_ref,
+        safetensors_index,
+        shards,
+        total_bytes,
+        manifest_blake3: String::new(),
+    };
+    manifest.manifest_blake3 = compute_model_manifest_blake3(&manifest);
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("serialize model manifest: {e}"))?;
+    let (manifest_root, _mb3) =
+        write_castore_envelope_bytes(store_dir, KIND_PROOF_MANIFEST, &manifest_bytes)?;
+
+    let slot_id = model_slot_id(model_id);
+    let mut slot = NobleModelSlotV1 {
+        schema: NOBLE_MODEL_SLOT_SCHEMA_V1.to_string(),
+        slot_id: slot_id.clone(),
+        model_id: model_id.to_string(),
+        manifest_castore_root: manifest_root,
+        manifest_blake3: manifest.manifest_blake3,
+        shard_count: manifest.shards.len(),
+        total_bytes: manifest.total_bytes,
+        slot_blake3: String::new(),
+    };
+    slot.slot_blake3 = compute_model_slot_blake3(&slot);
+    let slot_bytes =
+        serde_json::to_vec_pretty(&slot).map_err(|e| format!("serialize model slot: {e}"))?;
+    write_atomic_json(
+        &store_dir.join(format!("noble-index/slots/{slot_id}.json")),
+        &slot_bytes,
+    )?;
+    write_atomic_json(
+        &store_dir.join(format!("noble-index/active-meta/{slot_id}.json")),
+        &slot_bytes,
+    )?;
+    Ok(slot)
+}
+
+/// List and verify all `model__*.json` atomic slot pointers present in `noble-index/slots/`.
+pub fn list_verified_model_slots(store_dir: &Path) -> Result<Vec<NobleModelSlotV1>, String> {
+    let slots_dir = store_dir.join("noble-index/slots");
+    if !slots_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for ent in fs::read_dir(&slots_dir)
+        .map_err(|e| format!("read_dir `{}`: {e}", slots_dir.display()))?
+    {
+        let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if fname.starts_with("model__") && fname.ends_with(".json") {
+            names.push(fname);
+        }
+    }
+    names.sort();
+    for fname in names {
+        let spath = slots_dir.join(&fname);
+        require_not_symlink(&spath)?;
+        let raw = fs::read(&spath)
+            .map_err(|e| format!("FAIL-CLOSED read model slot `{}`: {e}", spath.display()))?;
+        let slot: NobleModelSlotV1 = serde_json::from_slice(&raw)
+            .map_err(|e| format!("FAIL-CLOSED parse model slot `{fname}`: {e}"))?;
+        if slot.schema != NOBLE_MODEL_SLOT_SCHEMA_V1
+            || slot.slot_blake3 != compute_model_slot_blake3(&slot)
+        {
+            return Err(format!(
+                "FAIL-CLOSED model slot `{fname}` slot_blake3 mismatch"
+            ));
+        }
+        out.push(slot);
+    }
+    Ok(out)
+}
+
+/// Resolve and hostile-store-verify an entire model (`config.json`, `tokenizer.json`,
+/// optional `model.safetensors.index.json`, and EVERY byte of EVERY safetensors shard in
+/// parallel) directly from `/var/lib/noble-store/noble-index/slots/model__*.json`.
+pub fn resolve_verified_model_slot(
+    store_dir: &Path,
+    model_id: &str,
+) -> Result<VerifiedNobleModelSource, String> {
+    let t0 = Instant::now();
+    let slot_id = model_slot_id(model_id);
+    let slot_path = store_dir.join(format!("noble-index/slots/{slot_id}.json"));
+    require_not_symlink(&slot_path)?;
+    let raw_slot = fs::read(&slot_path)
+        .map_err(|e| format!("FAIL-CLOSED read model slot `{}`: {e}", slot_path.display()))?;
+    let slot: NobleModelSlotV1 = serde_json::from_slice(&raw_slot)
+        .map_err(|e| format!("FAIL-CLOSED parse model slot `{slot_id}`: {e}"))?;
+    if slot.schema != NOBLE_MODEL_SLOT_SCHEMA_V1
+        || slot.slot_id != slot_id
+        || slot.model_id != model_id
+        || slot.slot_blake3 != compute_model_slot_blake3(&slot)
+    {
+        return Err(format!("FAIL-CLOSED model slot `{slot_id}` digest/binding mismatch"));
+    }
+
+    let (mkind, mbytes) = read_verified_castore_envelope(store_dir, &slot.manifest_castore_root)?;
+    if mkind != KIND_PROOF_MANIFEST {
+        return Err(format!("FAIL-CLOSED model manifest kind {mkind} != {KIND_PROOF_MANIFEST}"));
+    }
+    let manifest: NobleModelManifestV1 = serde_json::from_slice(&mbytes)
+        .map_err(|e| format!("FAIL-CLOSED parse model manifest: {e}"))?;
+    if manifest.schema != NOBLE_MODEL_MANIFEST_SCHEMA_V1
+        || manifest.model_id != model_id
+        || manifest.manifest_blake3 != compute_model_manifest_blake3(&manifest)
+        || manifest.manifest_blake3 != slot.manifest_blake3
+        || manifest.shards.len() != slot.shard_count
+        || manifest.total_bytes != slot.total_bytes
+    {
+        return Err(format!(
+            "FAIL-CLOSED model manifest `{model_id}` digest/slot binding mismatch"
+        ));
+    }
+
+    let verify_small = |fref: &NobleModelFileRef| -> Result<Vec<u8>, String> {
+        let (k, bytes) = read_verified_castore_envelope(store_dir, &fref.castore_root)?;
+        if k != fref.payload_kind_tag
+            || (bytes.len() as u64) != fref.byte_len
+            || blake3::hash(&bytes).to_hex().as_str() != fref.payload_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED model file `{}` castore/manifest mismatch",
+                fref.name
+            ));
+        }
+        Ok(bytes)
+    };
+    let config_bytes = verify_small(&manifest.config)?;
+    let tokenizer_bytes = verify_small(&manifest.tokenizer)?;
+    if let Some(ref idx_ref) = manifest.safetensors_index {
+        let _ = verify_small(idx_ref)?;
+    }
+
+    let shard_refs: Vec<NobleModelFileRef> = manifest.shards.values().cloned().collect();
+    let verified_shards: Vec<Result<(String, PathBuf), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = shard_refs
+            .iter()
+            .map(|sref| {
+                s.spawn(move || {
+                    let path = verify_castore_envelope_streaming(
+                        store_dir,
+                        &sref.castore_root,
+                        sref.payload_kind_tag,
+                        sref.byte_len,
+                        &sref.payload_blake3,
+                    )?;
+                    Ok((sref.name.clone(), path))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "shard verify thread panicked".to_string())?)
+            .collect()
+    });
+
+    let mut shard_paths = Vec::with_capacity(verified_shards.len());
+    for res in verified_shards {
+        shard_paths.push(res?);
+    }
+
+    let verify_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    Ok(VerifiedNobleModelSource {
+        status: NobleModelStoreStatus {
+            weights_store_verified: true,
+            model_id: model_id.to_string(),
+            slot_id,
+            manifest_castore_root: slot.manifest_castore_root,
+            manifest_blake3: manifest.manifest_blake3,
+            shards_verified: shard_paths.len(),
+            total_bytes_verified: manifest.total_bytes,
+            verify_ms,
+        },
+        config_bytes,
+        tokenizer_bytes,
+        shard_paths,
+    })
+}
+
+/// Extract all child chunk castore roots referenced by any chunked artifact in `manifest`
+/// (used by P2P `sync-from` / `sync-store` so chunked `base_checkpoint.ndjson` replicates completely).
+pub fn extract_chunked_manifest_child_roots(
+    store_dir: &Path,
+    manifest: &NobleUniversalGpuStoreManifest,
+) -> Result<Vec<String>, String> {
+    let mut child_roots = Vec::new();
+    for entry in manifest.artifacts.values() {
+        if entry.chunked {
+            let (_k, mbytes) = read_verified_castore_envelope(store_dir, &entry.castore_root)?;
+            let cm: ChunkedBlobManifest = serde_json::from_slice(&mbytes)
+                .map_err(|e| format!("parse chunk manifest `{}`: {e}", entry.name))?;
+            for ch in cm.chunks {
+                child_roots.push(ch.castore_root);
+            }
+        }
+    }
+    Ok(child_roots)
 }
 
 #[cfg(test)]
@@ -1152,5 +2155,62 @@ mod tests {
             &[("evil".into(), "ptx::arch9999::evil".into(), None)],
         )
         .is_err());
+    }
+
+    #[test]
+    fn model_weights_noble_store_ingest_verify_and_1byte_tamper_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onix-noble-model-store-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let src_dir = tmp.join("src-model");
+        let store_dir = tmp.join("noble-store");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(store_dir.join("mantle/castore")).expect("mkdir castore");
+
+        fs::write(src_dir.join("config.json"), br#"{"model_type":"qwen3"}"#).expect("cfg");
+        fs::write(src_dir.join("tokenizer.json"), br#"{"model":{"vocab":{}}}"#).expect("tok");
+        fs::write(
+            src_dir.join("model.safetensors"),
+            b"fake-safetensors-weight-shard-payload-for-hostile-store-test",
+        )
+        .expect("shard");
+
+        let slot = ingest_model_into_noble_store(&store_dir, "noble/test-model", &src_dir, false)
+            .expect("ingest model");
+        assert_eq!(slot.shard_count, 1);
+        assert_eq!(list_verified_model_slots(&store_dir).expect("list").len(), 1);
+
+        let verified =
+            resolve_verified_model_slot(&store_dir, "noble/test-model").expect("verify model");
+        assert!(verified.status.weights_store_verified);
+        assert_eq!(verified.shard_paths.len(), 1);
+
+        // Negative control 1: 1-byte tamper in safetensors shard inside mantle/castore MUST fail closed
+        let shard_content = &verified.shard_paths[0].1;
+        let orig = fs::read(shard_content).expect("read shard");
+        let mut tampered = orig.clone();
+        tampered[7] ^= 0x01;
+        fs::write(shard_content, &tampered).expect("corrupt shard");
+        assert!(
+            resolve_verified_model_slot(&store_dir, "noble/test-model").is_err(),
+            "1-byte weight tamper MUST fail closed"
+        );
+        fs::write(shard_content, &orig).expect("restore shard");
+        assert!(resolve_verified_model_slot(&store_dir, "noble/test-model").is_ok());
+
+        // Negative control 2: 1-byte tamper in noble-index/slots/model__*.json MUST fail closed
+        let slot_path = store_dir.join(format!("noble-index/slots/{}.json", slot.slot_id));
+        let orig_slot = fs::read(&slot_path).expect("read slot");
+        let mut bad_slot = orig_slot.clone();
+        bad_slot[4] ^= 0x01;
+        fs::write(&slot_path, &bad_slot).expect("corrupt slot");
+        assert!(
+            resolve_verified_model_slot(&store_dir, "noble/test-model").is_err(),
+            "1-byte model slot tamper MUST fail closed"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -240,10 +240,18 @@ impl ModelConfig {
         moe_expert_quant_q2: bool,
     ) -> Result<Self, String> {
         let cfg_path = model_dir.join("config.json");
-        let raw = std::fs::read_to_string(&cfg_path)
+        let raw = std::fs::read(&cfg_path)
             .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+        Self::from_config_bytes(&raw, kv_quant_q4, moe_expert_quant_q2)
+    }
+
+    pub fn from_config_bytes(
+        raw: &[u8],
+        kv_quant_q4: bool,
+        moe_expert_quant_q2: bool,
+    ) -> Result<Self, String> {
         let top_val: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("parse config.json: {e}"))?;
+            serde_json::from_slice(raw).map_err(|e| format!("parse config.json: {e}"))?;
         let val: &Value = if top_val["model_type"].as_str() == Some("nemotron_h_omni")
             && top_val["llm_config"].is_object()
         {
@@ -748,21 +756,19 @@ fn convert_f16_slice_to_bf16_inplace(bytes: &mut [u8]) {
 /// so all 48 Noble `BF16` shaders run universally on both `BF16` and `F16` MLX checkpoints.
 /// When `moe_expert_quant_q2` is true, requantizes `switch_mlp` expert triplets from MLX Q4
 /// (`36 B/64w`) to Noble Q2 (`20 B/64w`, `1.80x` compression) on the fly.
-fn load_safetensors_chunked_gpu(
+fn load_safetensors_shards_gpu(
     vk: &VulkanContext,
-    model_dir: &Path,
+    shard_paths: &[(String, PathBuf)],
     moe_expert_quant_q2: bool,
 ) -> Result<LoadedWeights, String> {
-    let shard_names = discover_safetensor_shards(model_dir)?;
-    let shard_count = shard_names.len();
+    let shard_count = shard_paths.len();
 
     let mut shard_files: Vec<File> = Vec::with_capacity(shard_count);
     let mut raw_entries: Vec<(usize, String, u64, u64, bool)> = Vec::new();
     let mut raw_index: HashMap<String, (usize, u64, u64, bool)> = HashMap::new();
 
-    for (s_idx, shard_name) in shard_names.iter().enumerate() {
-        let path = model_dir.join(shard_name);
-        let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    for (s_idx, (shard_name, path)) in shard_paths.iter().enumerate() {
+        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let mut len_buf = [0u8; 8];
         f.read_exact(&mut len_buf)
             .map_err(|e| format!("read safetensors header len ({shard_name}): {e}"))?;
@@ -1434,7 +1440,61 @@ impl NobleQwen3Engine {
         moe_expert_quant_q2: bool,
         kv_cache_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let mut config = ModelConfig::from_model_dir(model_dir, kv_quant_q4, moe_expert_quant_q2)?;
+        let config = ModelConfig::from_model_dir(model_dir, kv_quant_q4, moe_expert_quant_q2)?;
+        let shard_names = discover_safetensor_shards(model_dir)?;
+        let shard_paths: Vec<(String, PathBuf)> = shard_names
+            .into_iter()
+            .map(|name| {
+                let p = model_dir.join(&name);
+                (name, p)
+            })
+            .collect();
+        Self::load_with_config_and_shards(
+            config,
+            &shard_paths,
+            bundle,
+            backend_kind,
+            max_seq,
+            moe_expert_quant_q2,
+            kv_cache_dir,
+        )
+    }
+
+    pub fn load_from_verified_noble_model(
+        verified: &crate::noble_store::VerifiedNobleModelSource,
+        bundle: &AdmittedNobleBundle,
+        backend_kind: GpuBackendKind,
+        max_seq: usize,
+        kv_quant_q4: bool,
+        moe_expert_quant_q2: bool,
+        kv_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let config = ModelConfig::from_config_bytes(
+            &verified.config_bytes,
+            kv_quant_q4,
+            moe_expert_quant_q2,
+        )?;
+        Self::load_with_config_and_shards(
+            config,
+            &verified.shard_paths,
+            bundle,
+            backend_kind,
+            max_seq,
+            moe_expert_quant_q2,
+            kv_cache_dir,
+        )
+    }
+
+    fn load_with_config_and_shards(
+        mut config: ModelConfig,
+        shard_paths: &[(String, PathBuf)],
+        bundle: &AdmittedNobleBundle,
+        backend_kind: GpuBackendKind,
+        max_seq: usize,
+        moe_expert_quant_q2: bool,
+        kv_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let kv_quant_q4 = config.kv_quant_q4;
         let vk = VulkanContext::new_with_backend(backend_kind, &bundle.ptx_by_arch)?;
         if vk.is_cuda_ptx() && !config.is_moe {
             // Blackwell sm_121a: 16-lane 2-row fused SwiGLU (arch 18) outperforms 8-lane by +6.5%
@@ -1600,7 +1660,7 @@ impl NobleQwen3Engine {
             tensors,
             shard_count,
             total_bytes: total_arena,
-        } = load_safetensors_chunked_gpu(&vk, model_dir, config.is_moe && !config.is_nemotron_h && moe_expert_quant_q2)?;
+        } = load_safetensors_shards_gpu(&vk, shard_paths, config.is_moe && !config.is_nemotron_h && moe_expert_quant_q2)?;
         config.shard_count = shard_count;
         config.weight_buffer_chunks = weights_bufs.len();
         config.tensor_count = tensors.len();
@@ -4814,6 +4874,11 @@ impl NobleQwen3Engine {
     pub fn radix_cache_stats(&self) -> (usize, u64, u64) {
         let guard = self.radix_cache.lock().expect("radix cache lock");
         (guard.entry_count(), guard.total_hits, guard.total_hit_tokens)
+    }
+
+    pub fn radix_cache_castore_stats(&self) -> (u64, u64) {
+        let guard = self.radix_cache.lock().expect("radix cache lock");
+        (guard.castore_verified_hits, guard.castore_tamper_rejections)
     }
 
     /// Wave 1C: Prefill with automatic Radix `Q4-KV` prefix cache hit & snapshot.

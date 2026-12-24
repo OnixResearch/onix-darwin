@@ -57,10 +57,14 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
 
 impl BpeTokenizer {
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
+        let raw = std::fs::read(path)
             .map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::from_bytes(&raw)
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, String> {
         let val: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("parse tokenizer.json: {e}"))?;
+            serde_json::from_slice(raw).map_err(|e| format!("parse tokenizer.json: {e}"))?;
 
         let vocab_obj = val["model"]["vocab"]
             .as_object()

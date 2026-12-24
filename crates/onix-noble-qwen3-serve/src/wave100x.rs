@@ -69,7 +69,7 @@ pub struct RadixKvEntry {
     pub layers: Vec<CachedLayerQ4Kv>,
 }
 
-/// Longest-prefix-match in-RAM (+ optional NVMe disk) `Q4-KV` cache.
+/// Longest-prefix-match in-RAM + Noble Store Castore (`NOBLE-MANTLE-CN1` verified) `Q4-KV` cache.
 pub struct RadixKvCache {
     max_entries: usize,
     disk_dir: Option<PathBuf>,
@@ -77,12 +77,19 @@ pub struct RadixKvCache {
     lru_order: Vec<[u8; 32]>,
     pub total_hits: u64,
     pub total_hit_tokens: u64,
+    pub castore_verified_hits: u64,
+    pub castore_tamper_rejections: u64,
 }
+
+const KV_CASTORE_MAGIC: [u8; 16] = *b"NOBLE-MANTLE-CN1";
+const KV_CASTORE_NODE_LEN: usize = 59;
+const KV_CASTORE_KIND: u8 = 2;
 
 impl RadixKvCache {
     pub fn new(max_entries: usize, disk_dir: Option<PathBuf>) -> Self {
         if let Some(ref d) = disk_dir {
-            let _ = std::fs::create_dir_all(d);
+            let _ = std::fs::create_dir_all(d.join("mantle/castore"));
+            let _ = std::fs::create_dir_all(d.join("noble-index/by-key"));
         }
         Self {
             max_entries: max_entries.max(1),
@@ -91,6 +98,8 @@ impl RadixKvCache {
             lru_order: Vec::new(),
             total_hits: 0,
             total_hit_tokens: 0,
+            castore_verified_hits: 0,
+            castore_tamper_rejections: 0,
         }
     }
 
@@ -113,6 +122,7 @@ impl RadixKvCache {
             if let Some(entry) = self.load_from_disk(&key, len) {
                 self.total_hits += 1;
                 self.total_hit_tokens += entry.prefix_len as u64;
+                self.castore_verified_hits += 1;
                 self.insert_ram(key, entry.clone());
                 return Some(entry);
             }
@@ -143,17 +153,17 @@ impl RadixKvCache {
         self.entries.insert(key, entry);
     }
 
-    fn disk_path(&self, key: &[u8; 32]) -> Option<PathBuf> {
+    fn key_index_path(&self, key: &[u8; 32]) -> Option<PathBuf> {
         let dir = self.disk_dir.as_ref()?;
         let hex = blake3::Hash::from_bytes(*key).to_hex();
-        Some(dir.join(format!("q4kv_{}.bin", &hex[..24])))
+        Some(dir.join("noble-index/by-key").join(format!("kv_{}.json", &hex[..32])))
     }
 
     fn save_to_disk(&self, key: &[u8; 32], entry: &RadixKvEntry) {
-        let Some(path) = self.disk_path(key) else {
+        let (Some(dir), Some(idx_path)) = (self.disk_dir.as_ref(), self.key_index_path(key)) else {
             return;
         };
-        if path.exists() {
+        if idx_path.exists() {
             return;
         }
         let mut blob = Vec::new();
@@ -170,15 +180,72 @@ impl RadixKvCache {
             blob.extend_from_slice(&l.vq);
             blob.extend_from_slice(&l.vm);
         }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &blob).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let payload_b3 = *blake3::hash(&blob).as_bytes();
+        let mut node = Vec::with_capacity(KV_CASTORE_NODE_LEN);
+        node.extend_from_slice(&KV_CASTORE_MAGIC);
+        node.push(1);
+        node.push(KV_CASTORE_KIND);
+        node.push(0);
+        node.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+        node.extend_from_slice(&payload_b3);
+        let root_hex = blake3::hash(&node).to_hex().to_string();
+        let env_dir = dir.join("mantle/castore").join(&root_hex);
+        if std::fs::create_dir_all(&env_dir).is_err() {
+            return;
+        }
+        let node_tmp = env_dir.join("node.postcard.tmp");
+        let content_tmp = env_dir.join("content.tmp");
+        if std::fs::write(&node_tmp, &node).is_ok()
+            && std::fs::rename(&node_tmp, env_dir.join("node.postcard")).is_ok()
+            && std::fs::write(&content_tmp, &blob).is_ok()
+            && std::fs::rename(&content_tmp, env_dir.join("content")).is_ok()
+        {
+            let prefix_hex = blake3::Hash::from_bytes(*key).to_hex().to_string();
+            let payload_hex = blake3::Hash::from_bytes(payload_b3).to_hex().to_string();
+            let idx_json = format!(
+                "{{\"schema\":\"noble-kv-castore-key/v1\",\"prefix_blake3\":\"{prefix_hex}\",\"castore_root\":\"mantle/castore/{root_hex}\",\"payload_blake3\":\"{payload_hex}\",\"byte_len\":{}}}",
+                blob.len()
+            );
+            let idx_tmp = idx_path.with_extension("json.tmp");
+            if std::fs::write(&idx_tmp, idx_json.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&idx_tmp, &idx_path);
+            }
         }
     }
 
-    fn load_from_disk(&self, key: &[u8; 32], expected_len: usize) -> Option<RadixKvEntry> {
-        let path = self.disk_path(key)?;
-        let blob = std::fs::read(&path).ok()?;
+    fn load_from_disk(&mut self, key: &[u8; 32], expected_len: usize) -> Option<RadixKvEntry> {
+        let dir = self.disk_dir.as_ref()?;
+        let idx_path = self.key_index_path(key)?;
+        let idx_raw = std::fs::read(&idx_path).ok()?;
+        let idx_val: serde_json::Value = serde_json::from_slice(&idx_raw).ok()?;
+        let root_name = idx_val["castore_root"].as_str()?;
+        let expected_b3_hex = idx_val["payload_blake3"].as_str()?;
+        let root_hex = root_name.strip_prefix("mantle/castore/")?;
+        if root_hex.len() != 64 || !root_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
+        let env_dir = dir.join("mantle/castore").join(root_hex);
+        let node_bytes = std::fs::read(env_dir.join("node.postcard")).ok()?;
+        if node_bytes.len() != KV_CASTORE_NODE_LEN
+            || node_bytes[0..16] != KV_CASTORE_MAGIC
+            || node_bytes[16] != 1
+            || node_bytes[17] != KV_CASTORE_KIND
+            || blake3::hash(&node_bytes).to_hex().as_str() != root_hex
+        {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
+        let declared_size = u64::from_le_bytes(node_bytes[19..27].try_into().ok()?);
+        let declared_b3: [u8; 32] = node_bytes[27..59].try_into().ok()?;
+        let blob = std::fs::read(env_dir.join("content")).ok()?;
+        if (blob.len() as u64) != declared_size
+            || *blake3::hash(&blob).as_bytes() != declared_b3
+            || blake3::Hash::from_bytes(declared_b3).to_hex().as_str() != expected_b3_hex
+        {
+            self.castore_tamper_rejections += 1;
+            return None;
+        }
         if blob.len() < 12 {
             return None;
         }
@@ -547,14 +614,39 @@ mod tests {
             assert_eq!(hit.prefix_len, 32);
             assert_eq!(hit.layers[0].kq, vec![1, 2, 3, 4]);
         }
-        // Cold reload from NVMe disk
+        // Cold reload from Noble Store Castore (`NOBLE-MANTLE-CN1` verified)
         {
             let mut cache = RadixKvCache::new(4, Some(tmp.clone()));
             let mut prompt3 = prompt1[..32].to_vec();
             prompt3.push(777);
-            let hit = cache.find_longest_prefix(&prompt3).expect("NVMe disk prefix hit");
+            let hit = cache.find_longest_prefix(&prompt3).expect("NVMe castore prefix hit");
             assert_eq!(hit.prefix_len, 32);
             assert_eq!(hit.layers[0].vm, vec![13, 14, 15, 16]);
+            assert_eq!(cache.castore_verified_hits, 1);
+            assert_eq!(cache.castore_tamper_rejections, 0);
+        }
+        // Negative control: 1-byte tamper of KV castore blob MUST fail closed (cache miss, rejection counted)
+        {
+            let castore_root = tmp.join("mantle/castore");
+            let mut tampered = false;
+            for ent in std::fs::read_dir(&castore_root).expect("read castore") {
+                let p = ent.expect("ent").path().join("content");
+                if p.is_file() {
+                    let mut b = std::fs::read(&p).expect("read kv content");
+                    b[0] ^= 0x01;
+                    std::fs::write(&p, &b).expect("corrupt kv content");
+                    tampered = true;
+                }
+            }
+            assert!(tampered, "expected castore content file");
+            let mut cache = RadixKvCache::new(4, Some(tmp.clone()));
+            let mut prompt4 = prompt1[..32].to_vec();
+            prompt4.push(888);
+            assert!(
+                cache.find_longest_prefix(&prompt4).is_none(),
+                "1-byte tampered KV castore blob MUST be rejected fail-closed"
+            );
+            assert_eq!(cache.castore_tamper_rejections, 1);
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
