@@ -3737,6 +3737,31 @@ impl NobleQwen3Engine {
         }
     }
 
+    /// Wave 23: Zero-unsafe bit-exact broadcast of slot 0's recurrent state (WKV7 state +
+    /// `att_prev_x` + `ffn_prev_x`) to slots `1..batch` after shared-prefix prefill at B=1.
+    fn broadcast_recurrent_slot0(&self, batch: usize) {
+        if batch <= 1 || batch > self.max_batch_cap || self.recurrent_slot_ranges.is_empty() {
+            return;
+        }
+        for r in &self.recurrent_slot_ranges {
+            let len = r.slot_bytes as usize;
+            let mut scratch = vec![0u8; len];
+            self.vk.read_buf_bytes(
+                &self.recurrent_state_bufs[r.buf_idx],
+                r.base_off as usize,
+                &mut scratch,
+            );
+            for slot in 1..batch {
+                let dst_off = r.base_off + (slot as u64) * r.slot_bytes;
+                self.vk.write_buf_bytes(
+                    &self.recurrent_state_bufs[r.buf_idx],
+                    dst_off as usize,
+                    &scratch,
+                );
+            }
+        }
+    }
+
     fn record_nemotron_b1_pass(
         &self,
         token_id: Option<u32>,
@@ -4906,6 +4931,34 @@ impl NobleQwen3Engine {
                 }
             }
             let mut step = 0usize;
+            // Wave 23: Shared-prefix B=1 prefill + bit-exact recurrent state broadcast for RWKV-7
+            // (0.0 MB KV cache -> only tiny O(1) recurrent state needs cloning across slots 1..batch!).
+            if self.config.is_rwkv7 && batch >= 2 && finished.iter().all(|&f| !f) {
+                let min_plen = jobs.iter().map(|j| j.prompt_ids.len()).min().unwrap_or(0);
+                let mut common_prefix = 0usize;
+                while common_prefix + 1 < min_plen {
+                    let tok0 = jobs[0].prompt_ids[common_prefix];
+                    if jobs.iter().all(|j| j.prompt_ids[common_prefix] == tok0) {
+                        common_prefix += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if common_prefix >= 2 {
+                    for p in 0..common_prefix {
+                        if let Err(e) =
+                            self.batch_decode_rwkv7(&[jobs[0].prompt_ids[p]], &[p as u32], false)
+                        {
+                            for j in &jobs {
+                                let _ = j.tx.send(BatchTokenEvent::Error(e.clone()));
+                            }
+                            return;
+                        }
+                    }
+                    self.broadcast_recurrent_slot0(batch);
+                    step = common_prefix;
+                }
+            }
             while !finished.iter().all(|&f| f) {
                 let mut toks = Vec::with_capacity(batch);
                 let mut poss = Vec::with_capacity(batch);
