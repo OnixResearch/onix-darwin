@@ -3651,11 +3651,12 @@ impl NobleQwen3Engine {
             Ok("24") => (8..=23).contains(&batch),
             Ok("48") => (8..=48).contains(&batch),
             Ok("all") => batch >= 8,
-            // Wave 25 empirical crossover on Apple M2 Ultra:
-            // - B=8..=47: `arch 69 v8` (8-SG 1-acc 32x16x128, 15.1 KiB -> 16 SGs/core, ZERO sB bank conflicts!)
-            // - B>=48 (B=64, chunked prefill): `arch 53 v11` (8-SG 4-acc 32x64x64, 15.0 KiB -> 16 SGs/core,
-            //   ONLY 8 Q4 dequants/thread = 2.00 MMAs/dequant, ZERO sB bank conflicts!)
-            _ => (8..=47).contains(&batch),
+            // Wave 28 empirical crossover on Apple M2 Ultra:
+            // - B=2..=9: `arch 48` Wave 28 v3 (8-lane 128B full-cache-line sA-Only 4.5 KiB v4half, ZERO sB/sC!
+            //   Beats CoopMat `arch 69 v8` at B=8 by +11.8% on Qwen3-4B (428.9 vs 383.6) and +59.0% on Qwen3-32B (90.5 vs 56.9)!)
+            // - B=10..=47: `arch 69 v8` (8-SG 1-acc 32x16x128, 15.1 KiB -> 16 SGs/core, ZERO sB bank conflicts!)
+            // - B>=48 (B=64, chunked prefill): `arch 53 v11` (8-SG 4-acc 32x64x64, 15.0 KiB -> 16 SGs/core)
+            _ => (10..=47).contains(&batch),
         }
     }
 
@@ -3721,9 +3722,25 @@ impl NobleQwen3Engine {
                     1,
                 );
             }
+        } else if !self.vk.is_cuda_ptx()
+            && batch
+                >= std::env::var("NOBLE_BATCH16_MIN")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(2)
+        {
+            // Wave 28: sA-Only (2.25 KiB vec4<f16> X cache, ZERO sB/sC) + Direct-Register v4half
+            // `arch 48` (LocalSize=(32,4,1) -> 32 rows/WG, 4 lanes/row -> 32x lower X L2 traffic!).
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_q4_gemm_batch16,
+                set,
+                [n, k, fb, dst_off],
+                1,
+                n.div_ceil(32),
+                b_u32.div_ceil(16),
+            );
         } else if batch > 4 {
-            // Wave 27: Single-weight-pass Wave-27 v4 unrolled 2-way ILP `arch 48` for B=5..16
-            // (eliminates `arch 43`'s grid.z=2 double weight read for dense B=5..8 too!).
+            // CUDA-PTX or NOBLE_BATCH16_MIN fallback (`arch 2048`, 4 rows/WG)
             self.vk.cmd_dispatch_pc4(
                 &self.pipe_q4_gemm_batch16,
                 set,
