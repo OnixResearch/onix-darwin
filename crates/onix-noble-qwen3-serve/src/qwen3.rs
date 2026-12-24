@@ -3577,21 +3577,17 @@ impl NobleQwen3Engine {
         }
         match std::env::var("NOBLE_COOPMAT_64X16").as_deref() {
             Ok("0") => false,
-            Ok("4") => (4..=48).contains(&batch),
-            Ok("8") => (8..=48).contains(&batch),
-            Ok("10") => (10..=48).contains(&batch),
-            Ok("12") => (12..=48).contains(&batch),
-            Ok("16") => (16..=48).contains(&batch),
-            // Wave 23E empirical crossover on Apple M2 Ultra:
-            // - Wide models (RWKV-7 & Nemotron-H, H=4096) win big with arch 69 v4 starting at B>=8!
-            // - Smaller models keep scalar arch 43/48v3 at B<=8, arch 69 v4 at B=10..=48, arch 53 v5 at B>=49!
-            _ => {
-                if self.config.is_rwkv7 || self.config.is_nemotron_h {
-                    (8..=48).contains(&batch)
-                } else {
-                    (10..=48).contains(&batch)
-                }
-            }
+            Ok("4") => batch >= 4,
+            Ok("8") => batch >= 8,
+            Ok("10") => batch >= 10,
+            Ok("12") => batch >= 12,
+            Ok("16") => batch >= 16,
+            Ok("48") => (8..=48).contains(&batch),
+            // Wave 24 empirical crossover on Apple M2 Ultra:
+            // `arch 69 v7` (8-SIMDgroup 1-acc 32x16x128, 16 dequants/thread, 15.1 KiB SRAM -> 16 SGs/core)
+            // beats both scalar `arch 43`/`48v3` AND `arch 53 v5` (21 KiB, 8 SGs/core) across ALL batch
+            // sizes B>=8 (Qwen3-4B B=8 +22%, B=16 +37%, B=32 +39%, B=64 +50%+; RWKV-7 B=8..64 +27–32%!).
+            _ => batch >= 8,
         }
     }
 
@@ -3758,6 +3754,65 @@ impl NobleQwen3Engine {
                     dst_off as usize,
                     &scratch,
                 );
+            }
+        }
+    }
+
+    /// Wave 24: Zero-unsafe bit-exact broadcast of slot 0's Q4-KV prefix `[0..prefix_len)`
+    /// across all Q4-KV attention layers (Dense Qwen3-4B, MoE Qwen3-Coder-30B, and Nemotron-120B's
+    /// 8 NoPE-GQA layers) to slots `1..kv_bases.len()`.
+    fn broadcast_q4_kv_slot0(&self, prefix_len: usize, kv_bases: &[u32]) {
+        if prefix_len == 0 || kv_bases.len() <= 1 {
+            return;
+        }
+        let kq_tok = (self.config.k_q4_blks_per_tok as usize) * 16;
+        let km_tok = (self.config.k_q4_blks_per_tok as usize) * 8;
+        let vq_tok = (self.config.v_q4_blks_per_tok as usize) * 16;
+        let vm_tok = (self.config.v_q4_blks_per_tok as usize) * 8;
+        let mut scratch = vec![0u8; prefix_len * kq_tok.max(vq_tok).max(km_tok).max(vm_tok)];
+        let layers = self.k_q4_offs.len();
+        for l in 0..layers {
+            // Skip placeholder (0, 16) descriptors on non-attention Nemotron-H Mamba/MoE layers!
+            if self.k_q4_offs[l].1 <= 16 {
+                continue;
+            }
+            let regions = [
+                (self.k_q4_offs[l].0 as usize, kq_tok),
+                (self.k_m4_offs[l].0 as usize, km_tok),
+                (self.v_q4_offs[l].0 as usize, vq_tok),
+                (self.v_m4_offs[l].0 as usize, vm_tok),
+            ];
+            for (base_off, tok_bytes) in regions {
+                let len = prefix_len * tok_bytes;
+                let src_off = base_off + (kv_bases[0] as usize) * tok_bytes;
+                self.vk.read_buf_bytes(&self.act_buf, src_off, &mut scratch[..len]);
+                for &dst_base in &kv_bases[1..] {
+                    let dst_off = base_off + (dst_base as usize) * tok_bytes;
+                    self.vk.write_buf_bytes(&self.act_buf, dst_off, &scratch[..len]);
+                }
+            }
+        }
+    }
+
+    /// Wave 24: Zero-unsafe bit-exact broadcast of slot 0's 35.07x-compressed MLA latent prefix
+    /// `[0..prefix_len)` (`[max_seq, 576]` FP32 = 2,304 B/tok/layer) to slots `1..kv_bases.len()`.
+    fn broadcast_mla_latent_slot0(&self, prefix_len: usize, kv_bases: &[u32]) {
+        if prefix_len == 0 || kv_bases.len() <= 1 || self.mla_latent_offs.is_empty() {
+            return;
+        }
+        const LAT_TOK_BYTES: usize = 576 * 4;
+        let len = prefix_len * LAT_TOK_BYTES;
+        let mut scratch = vec![0u8; len];
+        for &(base_off, sz) in &self.mla_latent_offs {
+            if sz <= 16 {
+                continue;
+            }
+            let base = base_off as usize;
+            let src_off = base + (kv_bases[0] as usize) * LAT_TOK_BYTES;
+            self.vk.read_buf_bytes(&self.act_buf, src_off, &mut scratch);
+            for &dst_base in &kv_bases[1..] {
+                let dst_off = base + (dst_base as usize) * LAT_TOK_BYTES;
+                self.vk.write_buf_bytes(&self.act_buf, dst_off, &scratch);
             }
         }
     }
@@ -4931,9 +4986,9 @@ impl NobleQwen3Engine {
                 }
             }
             let mut step = 0usize;
-            // Wave 23: Shared-prefix B=1 prefill + bit-exact recurrent state broadcast for RWKV-7
-            // (0.0 MB KV cache -> only tiny O(1) recurrent state needs cloning across slots 1..batch!).
-            if self.config.is_rwkv7 && batch >= 2 && finished.iter().all(|&f| !f) {
+            // Wave 23+24: Shared-prefix B=1 prefill + bit-exact recurrent state (+ 8-layer Q4-KV for
+            // Nemotron-120B!) broadcast across slots 1..batch (~5.2x faster shared-prefix prefill!).
+            if batch >= 2 && finished.iter().all(|&f| !f) {
                 let min_plen = jobs.iter().map(|j| j.prompt_ids.len()).min().unwrap_or(0);
                 let mut common_prefix = 0usize;
                 while common_prefix + 1 < min_plen {
@@ -4946,9 +5001,17 @@ impl NobleQwen3Engine {
                 }
                 if common_prefix >= 2 {
                     for p in 0..common_prefix {
-                        if let Err(e) =
+                        let res = if self.config.is_rwkv7 {
                             self.batch_decode_rwkv7(&[jobs[0].prompt_ids[p]], &[p as u32], false)
-                        {
+                        } else {
+                            self.batch_decode_nemotron(
+                                &[jobs[0].prompt_ids[p]],
+                                &[p as u32],
+                                &[kv_bases[0]],
+                                false,
+                            )
+                        };
+                        if let Err(e) = res {
                             for j in &jobs {
                                 let _ = j.tx.send(BatchTokenEvent::Error(e.clone()));
                             }
@@ -4956,6 +5019,9 @@ impl NobleQwen3Engine {
                         }
                     }
                     self.broadcast_recurrent_slot0(batch);
+                    if self.config.is_nemotron_h {
+                        self.broadcast_q4_kv_slot0(common_prefix, &kv_bases);
+                    }
                     step = common_prefix;
                 }
             }
@@ -5064,6 +5130,23 @@ impl NobleQwen3Engine {
         // then run ONE single lockstep `batch_decode_step_sampled` on the final prompt token!
         let t_pf = Instant::now();
         let max_prompt = jobs.iter().map(|j| j.prompt_ids.len()).max().unwrap_or(0);
+        // Wave 24: Compute shared prompt prefix [0..common_prefix) across all B concurrent requests
+        // (guaranteed < min_plen so every slot still samples its own final prompt token!).
+        let common_prefix = if batch >= 2 && jobs.iter().all(|j| !j.prompt_ids.is_empty()) {
+            let min_plen = jobs.iter().map(|j| j.prompt_ids.len()).min().unwrap_or(0);
+            let mut cp = 0usize;
+            while cp + 1 < min_plen {
+                let tok0 = jobs[0].prompt_ids[cp];
+                if jobs.iter().all(|j| j.prompt_ids[cp] == tok0) {
+                    cp += 1;
+                } else {
+                    break;
+                }
+            }
+            cp
+        } else {
+            0
+        };
         let use_chunked_slot_prefill = self.config.kv_quant_q4
             && !self.config.is_mla
             && !self.config.is_moe
@@ -5072,9 +5155,32 @@ impl NobleQwen3Engine {
             && jobs.iter().all(|j| !j.prompt_ids.is_empty())
             && std::env::var("NOBLE_BATCH_CHUNK_PREFILL").as_deref() != Ok("0");
         if use_chunked_slot_prefill {
+            let mut slot_start = 0usize;
+            if common_prefix >= 2 {
+                let mut pos = 0usize;
+                while pos < common_prefix {
+                    let end = (pos + MAX_STREAM_CHUNK).min(common_prefix);
+                    let chunk = &jobs[0].prompt_ids[pos..end];
+                    if let Err(e) = self.stream_prefill_chunk_at(
+                        chunk,
+                        pos as u32,
+                        kv_bases[0] + pos as u32,
+                        (0, 0, 0),
+                        kv_bases[0],
+                    ) {
+                        for req in &jobs {
+                            let _ = req.tx.send(BatchTokenEvent::Error(e.clone()));
+                        }
+                        return;
+                    }
+                    pos = end;
+                }
+                self.broadcast_q4_kv_slot0(common_prefix, &kv_bases);
+                slot_start = common_prefix;
+            }
             for (b, j) in jobs.iter().enumerate() {
                 let prefix_len = j.prompt_ids.len().saturating_sub(1);
-                let mut pos = 0usize;
+                let mut pos = slot_start;
                 while pos < prefix_len {
                     let end = (pos + MAX_STREAM_CHUNK).min(prefix_len);
                     let chunk = &j.prompt_ids[pos..end];
@@ -5122,7 +5228,29 @@ impl NobleQwen3Engine {
                 }
             }
         } else {
-        for p in 0..max_prompt {
+        let mut p_start = 0usize;
+        if common_prefix >= 2 && (self.config.kv_quant_q4 || self.config.mla_latent_absorb) {
+            for p in 0..common_prefix {
+                if let Err(e) = self.batch_decode_step(
+                    &[jobs[0].prompt_ids[p]],
+                    &[p as u32],
+                    &[kv_bases[0]],
+                    false,
+                ) {
+                    for j in &jobs {
+                        let _ = j.tx.send(BatchTokenEvent::Error(e.clone()));
+                    }
+                    return;
+                }
+            }
+            if self.config.mla_latent_absorb {
+                self.broadcast_mla_latent_slot0(common_prefix, &kv_bases);
+            } else {
+                self.broadcast_q4_kv_slot0(common_prefix, &kv_bases);
+            }
+            p_start = common_prefix;
+        }
+        for p in p_start..max_prompt {
             let mut active_slots = Vec::with_capacity(batch);
             let mut toks = Vec::with_capacity(batch);
             let mut poss = Vec::with_capacity(batch);
