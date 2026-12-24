@@ -1094,13 +1094,13 @@ pub fn load_noble_artifacts(source: &NobleArtifactSource) -> Result<LoadedNobleA
                     total_logical_bytes: total_bytes,
                     spirv_slice_count: usize::from(
                         artifacts.contains_key("noble_qwen3_borealis.nfat3"),
-                    ) * 55,
+                    ) * 58,
                     metal_slice_count: usize::from(
                         artifacts.contains_key("noble_apple_metal_msl31.nfat3"),
-                    ) * 55,
+                    ) * 58,
                     ptx_slice_count: usize::from(
                         artifacts.contains_key("noble_blackwell_ptx88_sm121a.nfat3"),
-                    ) * 55,
+                    ) * 58,
                     npkg_blake3: hash_opt("noble_qwen3_m2_ultra.npkg"),
                     spirv_nfat_blake3: hash_opt("noble_qwen3_borealis.nfat3"),
                     metal_nfat_blake3: hash_opt("noble_apple_metal_msl31.nfat3"),

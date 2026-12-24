@@ -49,6 +49,7 @@ struct AppState {
     composed_chains: Mutex<BTreeMap<String, ComposedFnChainSpec>>,
     fn_fusions: BTreeMap<String, NobleStoreFnFusionNode>,
     prefill_peer: Option<String>,
+    disagg_min_tokens: usize,
     tokenizer: BpeTokenizer,
     engine: Mutex<NobleQwen3Engine>,
     draft_engine: Option<Mutex<NobleQwen3Engine>>,
@@ -182,7 +183,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             content_len = v.trim().parse::<usize>().unwrap_or(0);
         }
     }
-    let mut body = vec![0u8; content_len.min(8 * 1024 * 1024)];
+    let mut body = vec![0u8; content_len.min(128 * 1024 * 1024)];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
         write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"truncated body"}"#);
         return;
@@ -205,7 +206,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let last_acc = *state.last_spec_accepted.lock().expect("acc lock");
             let payload = json!({
                 "status": "ok",
-                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 + 55x3=165 Universal GPU Shaders [55 SPIR-V + 55 Apple Metal 3.1 + 55 Blackwell PTX 8.8], NSSA-IR Fused K-Norm+RoPE+Q4 [arch 59] + On-GPU Dynamic Landmark Promote [arch 60] + Live Leaf Hot-Swap + P2P Store Delta Sync + Disagg MLA Gateway)",
+                "engine": "onix-noble-qwen3-serve (100% Noble .npkg v3 + Native Content-Addressed Noble Store v2 + 58x3=174 Universal GPU Shaders [58 SPIR-V + 58 Apple Metal 3.1 + 58 Blackwell PTX 8.8], True Attention-Score H2O Eviction [arch 61+60] + 1-Dispatch Batched MoE [arch 31+62+63] + Universal GQA/MLA Disagg Gateway + Hybrid Suffix-Spec+Burst-8)",
                 "model_id": state.model_id,
                 "model_config": state.model_config,
                 "draft_model_config": state.draft_config,
@@ -884,7 +885,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             };
             let prompt_ids = state.tokenizer.encode(&formatted);
             let eng = state.engine.lock().expect("engine lock");
-            match eng.prefill_export_mla_latent(&prompt_ids, quant) {
+            match eng.prefill_export_kv(&prompt_ids, quant) {
                 Ok(mut resp) => {
                     resp["model"] = json!(state.model_id);
                     write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
@@ -898,10 +899,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/v1/noble/kv/import-and-decode") => {
-            // Wave 13 Live Cross-Silicon Disaggregated MLA Import-and-Decode:
-            // Verifies BLAKE3 seal fail-closed (403 on tamper), restores ALL 27 absorbed MLA layers
-            // directly into live GPU KV memory, and decodes from pos = prompt_len with ZERO re-prefill!
+            // Wave 16C Universal Cross-Silicon Disaggregated KV Import-and-Decode (MLA + GQA Q4-KV):
+            // Verifies BLAKE3 seal fail-closed (403 on tamper), restores ALL layers directly into
+            // live GPU KV memory, and decodes from pos = prompt_len with ZERO re-prefill!
             let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let kind = req_json["kind"].as_str().unwrap_or("");
             let num_layers = req_json["num_layers"].as_u64().unwrap_or(0) as usize;
             let prompt_len = req_json["prompt_len"].as_u64().unwrap_or(0) as usize;
             let first_token = req_json["first_token"].as_u64().unwrap_or(0) as u32;
@@ -930,7 +932,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             };
             let eng = state.engine.lock().expect("engine lock");
-            match eng.import_mla_latent_and_decode(
+            let effective_kind = if kind.is_empty() {
+                if eng.config.mla_latent_absorb { "mla_latent" } else { "gqa_q4" }
+            } else {
+                kind
+            };
+            match eng.import_kv_and_decode(
+                effective_kind,
                 num_layers,
                 prompt_len,
                 first_token,
@@ -943,14 +951,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Ok((gen_ids, import_ms, decode_tok_s)) => {
                     let text = state.tokenizer.decode(&gen_ids);
                     let resp = json!({
-                        "schema": "noble-mla-disagg-live-decode/v2",
+                        "schema": if effective_kind == "gqa_q4" { "noble-gqa-q4-disagg-live-decode/v1" } else { "noble-mla-disagg-live-decode/v2" },
+                        "kind": effective_kind,
                         "model": state.model_id,
                         "decode_device": eng.vk.device_name,
                         "decode_backend": eng.vk.backend_name(),
                         "imported_layers": num_layers,
                         "prompt_len": prompt_len,
                         "zero_reprefill": true,
-                        "quant": quant,
+                        "quant": if effective_kind == "gqa_q4" { "q4" } else { quant },
                         "verified_seal_blake3": expected_seal,
                         "import_ms": (import_ms * 100.0).round() / 100.0,
                         "decode_tok_s": (decode_tok_s * 100.0).round() / 100.0,
@@ -1219,15 +1228,30 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let prompt_len = prompt_ids.len();
             let req_id = format!("chatcmpl-noble-{}", unix_secs());
 
-            // Wave 15D Live Fleet Disaggregated Prefill/Decode Gateway:
-            // When `--prefill-peer` or `"disagg_prefill_peer"` is set, route prompt prefill to
-            // the remote peer (e.g. NVIDIA GB10 Blackwell Tensor Cores), pull the 35.07x
-            // BLAKE3-sealed 27-layer MLA latent KV, and decode locally on M2 Ultra with ZERO re-prefill!
-            let disagg_peer = req_json["disagg_prefill_peer"]
+            // Wave 16C Universal Fleet Disaggregated Prefill/Decode Gateway (MLA + GQA Q4-KV)
+            // with Automatic Prompt-Length Threshold Routing (`--disagg-min-tokens`):
+            // - Explicit `"disagg_prefill_peer"` in request always routes to that peer.
+            // - Configured CLI `--prefill-peer` routes automatically ONLY when `prompt_len >= disagg_min_tokens`
+            //   (keeping short interactive prompts 100% local on M2 Ultra with zero network RTT!).
+            let explicit_peer = req_json["disagg_prefill_peer"]
                 .as_str()
-                .map(ToString::to_string)
-                .or_else(|| state.prefill_peer.clone());
+                .map(ToString::to_string);
+            let disagg_min_tokens = req_json["disagg_min_tokens"]
+                .as_u64()
+                .map(|v| v as usize)
+                .unwrap_or(state.disagg_min_tokens);
+            let disagg_peer = explicit_peer.or_else(|| {
+                state
+                    .prefill_peer
+                    .as_ref()
+                    .filter(|_| prompt_len >= disagg_min_tokens)
+                    .cloned()
+            });
+            let disagg_skipped_short =
+                disagg_peer.is_none() && state.prefill_peer.is_some() && prompt_len < disagg_min_tokens;
+            let kv_evict_budget = req_json["kv_evict_budget"].as_u64().map(|v| v as usize);
             if !stream_mode
+                && kv_evict_budget.is_none()
                 && let Some(peer_url) = disagg_peer
             {
                 let disagg_quant = req_json["disagg_quant"].as_str().unwrap_or("q8");
@@ -1265,6 +1289,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     return;
                 }
                 let pj: Value = serde_json::from_slice(&pbody).unwrap_or_else(|_| json!({}));
+                let kv_kind = pj["kind"].as_str().unwrap_or("");
                 let num_layers = pj["num_layers"].as_u64().unwrap_or(0) as usize;
                 let p_len = pj["prompt_len"].as_u64().unwrap_or(prompt_len as u64) as usize;
                 let first_tok = pj["first_token"].as_u64().unwrap_or(0) as u32;
@@ -1283,7 +1308,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                 };
                 let eng = state.engine.lock().expect("engine lock");
-                match eng.import_mla_latent_and_decode(
+                match eng.import_kv_and_decode(
+                    kv_kind,
                     num_layers,
                     p_len,
                     first_tok,
@@ -1313,15 +1339,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             },
                             "noble_disagg": {
                                 "routed": true,
+                                "kind": if kv_kind.is_empty() { if eng.config.mla_latent_absorb { "mla_latent" } else { "gqa_q4" } } else { kv_kind },
                                 "zero_reprefill": true,
+                                "disagg_min_tokens": disagg_min_tokens,
                                 "prefill_peer": peer_url,
-                                "prefill_device": pj["device"],
-                                "prefill_backend": pj["backend"],
+                                "prefill_device": pj["prefill_device"].as_str().or_else(|| pj["device"].as_str()),
+                                "prefill_backend": pj["prefill_backend"].as_str().or_else(|| pj["backend"].as_str()),
                                 "decode_device": state.device_name,
                                 "decode_backend": eng.vk.backend_name(),
-                                "quant": disagg_quant,
+                                "quant": pj["quant"].as_str().unwrap_or(disagg_quant),
                                 "wire_bytes": wire.len(),
-                                "compression_x": pj["compression_x"],
+                                "compression_ratio": pj["compression_ratio"],
                                 "verified_seal_blake3": seal_b3,
                                 "peer_prefill_ms": pj["prefill_ms"],
                                 "net_plus_prefill_ms": (net_and_prefill_ms * 100.0).round() / 100.0,
@@ -1349,6 +1377,75 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             &json!({"error": e}).to_string(),
                         );
                         return;
+                    }
+                }
+            }
+
+            // Wave 16A Live Attention-Score Heavy-Hitter Eviction (`arch 61` + `arch 60`):
+            // Whenever a live prompt exceeds `max_seq` (or an explicit `kv_evict_budget`) on dense
+            // Q4-KV GQA, stream it through Sink+Landmark+Ring with true GPU softmax attention scoring
+            // instead of failing with `prompt > max_seq`!
+            if !stream_mode {
+                let eng = state.engine.lock().expect("engine lock");
+                let needs_evict = eng.config.kv_quant_q4
+                    && !eng.config.is_mla
+                    && !eng.config.is_moe
+                    && eng.config.has_qk_norm
+                    && (prompt_len >= eng.max_seq
+                        || kv_evict_budget.is_some_and(|b| prompt_len >= b.clamp(256, eng.max_seq)));
+                if needs_evict {
+                    let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
+                    match eng.prefill_oversized_prompt_attn_evict(
+                        &prompt_ids,
+                        kv_evict_budget,
+                        max_tokens,
+                        &state.stop_token_ids,
+                    ) {
+                        Ok((gen_ids, evict_telemetry)) => {
+                            let disp_used =
+                                eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
+                            let dec_tps = evict_telemetry["decode_tok_s"].as_f64().unwrap_or(0.0);
+                            drop(eng);
+                            if dec_tps > 0.0 {
+                                *state.last_decode_tok_s.lock().expect("tps lock") = dec_tps;
+                            }
+                            let text = state.tokenizer.decode(&gen_ids);
+                            let resp = json!({
+                                "id": req_id,
+                                "object": "chat.completion",
+                                "created": unix_secs(),
+                                "model": state.model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": text},
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {
+                                    "prompt_tokens": prompt_len,
+                                    "completion_tokens": gen_ids.len(),
+                                    "total_tokens": prompt_len + gen_ids.len()
+                                },
+                                "noble_kv_eviction": evict_telemetry,
+                                "noble_proof": {
+                                    "npkg_v3_blake3": state.attestation.npkg_v3_blake3,
+                                    "nfat_v3_blake3": state.attestation.nfat_v3_blake3,
+                                    "noble_shader_dispatches": disp_used,
+                                    "kv_quant": "q4_attn_evict",
+                                }
+                            });
+                            write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
+                            return;
+                        }
+                        Err(e) => {
+                            drop(eng);
+                            write_http(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "application/json",
+                                &json!({"error": e}).to_string(),
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -1484,7 +1581,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let _ = stream.flush();
             } else {
                 let text = state.tokenizer.decode(&gen_ids);
-                let resp = json!({
+                let mut resp = json!({
                     "id": req_id,
                     "object": "chat.completion",
                     "created": unix_secs(),
@@ -1511,6 +1608,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "spec_mean_accepted": mean_spec_acc
                     }
                 });
+                if disagg_skipped_short {
+                    resp["noble_disagg"] = json!({
+                        "routed": false,
+                        "reason": "prompt_below_threshold",
+                        "prompt_tokens": prompt_len,
+                        "disagg_min_tokens": disagg_min_tokens,
+                        "configured_peer": state.prefill_peer,
+                    });
+                }
                 write_http(&mut stream, "200 OK", "application/json", &resp.to_string());
             }
         }
@@ -1544,6 +1650,7 @@ fn main() -> Result<(), String> {
     let mut verify_ptx_bundle = false;
     let mut backend_kind = GpuBackendKind::Auto;
     let mut prefill_peer: Option<String> = None;
+    let mut disagg_min_tokens = 256usize;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -1596,6 +1703,12 @@ fn main() -> Result<(), String> {
             "--verify-metal-bundle" => { verify_metal_bundle = true; }
             "--verify-ptx-bundle" => { verify_ptx_bundle = true; }
             "--prefill-peer" => { i += 1; prefill_peer = Some(args[i].clone()); }
+            "--disagg-min-tokens" => {
+                i += 1;
+                disagg_min_tokens = args[i]
+                    .parse()
+                    .map_err(|e| format!("disagg-min-tokens: {e}"))?;
+            }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
@@ -1633,7 +1746,7 @@ fn main() -> Result<(), String> {
     }
 
     eprintln!(
-        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 55x3=165 Universal GPU NFAT v3 admission from {} (noble_store={})...",
+        "[onix-noble-qwen3-serve] Step 1/3: Fail-closed Lean 4.35 + LMS .npkg v3 & 58x3=174 Universal GPU NFAT v3 admission from {} (noble_store={})...",
         artifact_source.display_path(),
         artifact_source.is_noble_store()
     );
@@ -1957,6 +2070,7 @@ fn main() -> Result<(), String> {
         composed_chains: Mutex::new(admitted.composed_chains),
         fn_fusions: admitted.fn_fusions,
         prefill_peer,
+        disagg_min_tokens,
         tokenizer,
         engine: Mutex::new(engine),
         draft_engine: draft_engine_opt.map(Mutex::new),

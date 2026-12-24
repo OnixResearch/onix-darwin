@@ -26,13 +26,15 @@ use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4,
     NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32, NFAT_ARCH_BOREALIS_EMBED_Q4,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128,
-    NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
+    NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128,
+    NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_VEC4,
     NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED, NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT,
     NFAT_ARCH_BOREALIS_KV_QUANT_Q4_WRITE, NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128,
     NFAT_ARCH_BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE,
     NFAT_ARCH_BOREALIS_MLA_LATENT_ATTN_FLASH8_D576, NFAT_ARCH_BOREALIS_MLA_QK_ROPE_D192_KV_PACK,
     NFAT_ARCH_BOREALIS_MLA_Q_ABSORB_ROPE_D576, NFAT_ARCH_BOREALIS_MLA_V_ABSORB_BF16,
+    NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4, NFAT_ARCH_BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4,
     NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2, NFAT_ARCH_BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4,
     NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2,
     NFAT_ARCH_BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4, NFAT_ARCH_BOREALIS_MOE_TOPK_ROUTER_F32,
@@ -792,6 +794,7 @@ enum LayerAttn {
         kv_q4_promote: Option<VkDescriptorSet>,
         gqa_attn: [VkDescriptorSet; PREFILL_BATCH],
         gqa_attn_batch: Option<VkDescriptorSet>,
+        gqa_attn_score: Option<VkDescriptorSet>,
     },
     Mla {
         q_proj: VkDescriptorSet,
@@ -826,6 +829,8 @@ enum LayerMlp {
         router_b: Vec<VkDescriptorSet>,
         fused_gate_up_b: Vec<VkDescriptorSet>,
         fused_down_b: Vec<VkDescriptorSet>,
+        batched_gate_up: Option<VkDescriptorSet>,
+        batched_down: Option<VkDescriptorSet>,
         shared_experts: Option<SharedExpertsSets>,
     },
 }
@@ -869,6 +874,9 @@ pub struct NobleQwen3Engine {
     out_toks16_offset: usize,
     slot_meta_offset: usize,
     mla_write_meta_offset: usize,
+    attn_scores_offset: usize,
+    attn_score_layer_stride_bytes: usize,
+    attn_score_layers: Vec<usize>,
     mla_latent_offs: Vec<(u64, u64)>,
     k_q4_offs: Vec<(u64, u64)>,
     k_m4_offs: Vec<(u64, u64)>,
@@ -910,6 +918,9 @@ pub struct NobleQwen3Engine {
     _pipe_residual_rmsnorm: ComputePipeline,
     pipe_k_norm_rope_q4_fused: ComputePipeline,
     pipe_kv_q4_promote: ComputePipeline,
+    pipe_gqa_flash8_q4kv_score: ComputePipeline,
+    pipe_moe_batched_gate_up: ComputePipeline,
+    pipe_moe_batched_down: ComputePipeline,
     pipe_swiglu: ComputePipeline,
     pipe_embed_q4: ComputePipeline,
     pipe_argmax_vec4: ComputePipeline,
@@ -1032,6 +1043,9 @@ impl NobleQwen3Engine {
         let _pipe_residual_rmsnorm = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16)?, "noble_residual_rmsnorm_vec4_bf16", 4, 16)?;
         let pipe_k_norm_rope_q4_fused = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED)?, "noble_k_norm_rope_q4_write_fused", 4, 16)?;
         let pipe_kv_q4_promote = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT)?, "noble_kv_q4_promote_slot", 4, 16)?;
+        let pipe_gqa_flash8_q4kv_score = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128)?, "noble_gqa_attn_flash8_q4kv_score_d128", 7, 16)?;
+        let pipe_moe_batched_gate_up = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4)?, "noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16", 9, 16)?;
+        let pipe_moe_batched_down = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4)?, "noble_moe_batched_down_reduce_q4_uvec4_bf16", 7, 16)?;
         let pipe_swiglu = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_SWIGLU)?, "noble_swiglu", 3, 16)?;
         let pipe_embed_q4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_EMBED_Q4)?, "noble_embed_q4", 4, 16)?;
         let pipe_argmax_vec4 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32)?, "noble_argmax_vec4_f32", 2, 16)?;
@@ -1196,8 +1210,9 @@ impl NobleQwen3Engine {
             16
         });
         let (off_inv_freq, sz_inv_freq) = alloc_act(128);
+        let moe_batched_slots = b16 * u64::from(config.num_experts_per_tok.max(1));
         let mlp_slots = b64
-            .max(config.num_experts_per_tok as u64)
+            .max(moe_batched_slots)
             .max(MAX_MOE_PARALLEL_SLOTS as u64);
         let (off_gate, sz_gate) = alloc_act(mlp_slots * mlp_tok_bytes);
         let (off_up, sz_up) = alloc_act(mlp_slots * mlp_tok_bytes);
@@ -1216,10 +1231,29 @@ impl NobleQwen3Engine {
         let (off_out_toks16, _) = alloc_act(b16 * 16);
         let (off_slot_meta, sz_slot_meta) = alloc_act(b64 * 8);
         let (off_mla_write_meta, sz_mla_write_meta) = alloc_act(b64 * 8);
-        let (off_router_logits, sz_router_logits) = alloc_act(256 * 4);
-        let (off_expert_ids, sz_expert_ids) = alloc_act(32 * 4);
-        let (off_expert_wts, sz_expert_wts) = alloc_act(32 * 4);
-        let kv_start = off_expert_wts + align_up(sz_expert_wts);
+        // Wave 16B: Batched B<=16 MoE router logits (256 f32/tok = 1024 B aligned), expert IDs & weights
+        let (off_router_logits, sz_router_logits) = alloc_act(b16 * 256 * 4);
+        let (off_expert_ids, sz_expert_ids) = alloc_act(b16 * 32 * 4);
+        let (off_expert_wts, sz_expert_wts) = alloc_act(b16 * 32 * 4);
+        // Wave 16A: True GPU softmax attention-mass score buffer for 4 strided layers (`arch 61`)
+        let attn_score_layers: Vec<usize> = if !config.is_mla && kv_quant_q4 && config.num_hidden_layers > 0 {
+            let nl = config.num_hidden_layers;
+            let mut v = vec![nl / 4, nl / 2, (nl * 3) / 4, nl - 1];
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            Vec::new()
+        };
+        let attn_score_layer_stride_bytes = if !attn_score_layers.is_empty() {
+            align_up(u64::from(config.num_attention_heads) * (max_seq as u64) * 4)
+        } else {
+            16
+        };
+        let (off_attn_scores, sz_attn_scores) = alloc_act(
+            (attn_score_layers.len().max(1) as u64) * attn_score_layer_stride_bytes,
+        );
+        let kv_start = off_attn_scores + align_up(sz_attn_scores);
         let mut k_fp32_offs = Vec::with_capacity(config.num_hidden_layers);
         let mut v_fp32_offs = Vec::with_capacity(config.num_hidden_layers);
         let mut k_q4_offs = Vec::with_capacity(config.num_hidden_layers);
@@ -1315,6 +1349,9 @@ impl NobleQwen3Engine {
         let brouter = a_info(off_router_logits, sz_router_logits);
         let beids = a_info(off_expert_ids, sz_expert_ids);
         let bewts = a_info(off_expert_wts, sz_expert_wts);
+        let brouter_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
+            .map(|t| a_info(off_router_logits + (t as u64) * 256 * 4, 256 * 4))
+            .collect();
 
         let bx_t: Vec<VkDescriptorBufferInfo> = (0..MAX_CONT_BATCH)
             .map(|t| a_info(off_x + (t as u64) * x_tok_bytes, x_tok_bytes))
@@ -1631,6 +1668,26 @@ impl NobleQwen3Engine {
                     (None, None, None)
                 };
 
+                let gqa_attn_score = if kv_quant_q4
+                    && let Some(slot_idx) = attn_score_layers.iter().position(|&sl| sl == l)
+                {
+                    let bkq = a_info(k_q4_offs[l].0, k_q4_offs[l].1);
+                    let bkm = a_info(k_m4_offs[l].0, k_m4_offs[l].1);
+                    let bvq = a_info(v_q4_offs[l].0, v_q4_offs[l].1);
+                    let bvm = a_info(v_m4_offs[l].0, v_m4_offs[l].1);
+                    let bscores = a_info(
+                        off_attn_scores + (slot_idx as u64) * attn_score_layer_stride_bytes,
+                        attn_score_layer_stride_bytes,
+                    );
+                    Some(vk.alloc_and_write_set(
+                        pool,
+                        pipe_gqa_flash8_q4kv_score.set_layout,
+                        &[bq_t[0], bkq, bkm, bvq, bvm, battn_t[0], bscores],
+                    )?)
+                } else {
+                    None
+                };
+
                 LayerAttn::Gqa {
                     q_proj: mk_q4(&format!("{p}.self_attn.q_proj"), bnorm, bq)?,
                     k_proj: mk_q4(&format!("{p}.self_attn.k_proj"), bnorm, bktmp)?,
@@ -1645,6 +1702,7 @@ impl NobleQwen3Engine {
                     kv_q4_promote,
                     gqa_attn: gqa_attn_v.try_into().map_err(|_| "gqa_attn len")?,
                     gqa_attn_batch,
+                    gqa_attn_score,
                 }
             };
 
@@ -1666,6 +1724,10 @@ impl NobleQwen3Engine {
                     off_mlp,
                     u64::from(config.num_experts_per_tok) * u64::from(config.moe_intermediate_size) * 4,
                 );
+                let bmlp_moe_batched = a_info(
+                    off_mlp,
+                    moe_batched_slots * u64::from(config.moe_intermediate_size) * 4,
+                );
 
                 let mut router_b = Vec::with_capacity(MAX_CONT_BATCH);
                 let mut fused_gate_up_b = Vec::with_capacity(MAX_CONT_BATCH);
@@ -1675,7 +1737,7 @@ impl NobleQwen3Engine {
                         router_b.push(vk.alloc_and_write_set(
                             pool,
                             pipe_bf16_gemv.set_layout,
-                            &[bnorm_t[b], rw, brouter],
+                            &[bnorm_t[b], rw, brouter_t[b]],
                         )?);
                     } else {
                         let rs = w_info(&format!("{p}.mlp.gate.scales"))?;
@@ -1683,7 +1745,7 @@ impl NobleQwen3Engine {
                         router_b.push(vk.alloc_and_write_set(
                             pool,
                             pipe_q8_gemv.set_layout,
-                            &[bnorm_t[b], rw, rs, rb, brouter],
+                            &[bnorm_t[b], rw, rs, rb, brouter_t[b]],
                         )?);
                     }
                     fused_gate_up_b.push(vk.alloc_and_write_set(
@@ -1697,6 +1759,22 @@ impl NobleQwen3Engine {
                         &[bmlp_moe, down_w, down_s, down_b, bx_t[b], beids, bewts],
                     )?);
                 }
+                let (batched_gate_up, batched_down) = if config.moe_expert_bits == 4 {
+                    (
+                        Some(vk.alloc_and_write_set(
+                            pool,
+                            pipe_moe_batched_gate_up.set_layout,
+                            &[bnorm, gate_w, gate_s, gate_b, up_w, up_s, up_b, bmlp_moe_batched, beids],
+                        )?),
+                        Some(vk.alloc_and_write_set(
+                            pool,
+                            pipe_moe_batched_down.set_layout,
+                            &[bmlp_moe_batched, down_w, down_s, down_b, bx, beids, bewts],
+                        )?),
+                    )
+                } else {
+                    (None, None)
+                };
 
                 let shared_experts =
                     if tensors.contains_key(&format!("{p}.mlp.shared_experts.gate_proj.weight")) {
@@ -1729,6 +1807,8 @@ impl NobleQwen3Engine {
                     router_b,
                     fused_gate_up_b,
                     fused_down_b,
+                    batched_gate_up,
+                    batched_down,
                     shared_experts,
                 }
             } else {
@@ -1842,6 +1922,9 @@ impl NobleQwen3Engine {
             out_toks16_offset: off_out_toks16 as usize,
             slot_meta_offset: off_slot_meta as usize,
             mla_write_meta_offset: off_mla_write_meta as usize,
+            attn_scores_offset: off_attn_scores as usize,
+            attn_score_layer_stride_bytes: attn_score_layer_stride_bytes as usize,
+            attn_score_layers,
             mla_latent_offs,
             k_q4_offs,
             k_m4_offs,
@@ -1883,6 +1966,9 @@ impl NobleQwen3Engine {
             _pipe_residual_rmsnorm,
             pipe_k_norm_rope_q4_fused,
             pipe_kv_q4_promote,
+            pipe_gqa_flash8_q4kv_score,
+            pipe_moe_batched_gate_up,
+            pipe_moe_batched_down,
             pipe_swiglu,
             pipe_embed_q4,
             pipe_argmax_vec4,
@@ -2057,7 +2143,7 @@ impl NobleQwen3Engine {
     }
 
     fn record_token_pass(&self, token_id: u32, pos: u32, compute_logits: bool) -> u64 {
-        self.record_token_pass_ex(Some(token_id), pos, compute_logits, 0)
+        self.record_token_pass_inner(Some(token_id), pos, compute_logits, 0, false)
     }
 
     fn record_token_pass_ex(
@@ -2066,6 +2152,17 @@ impl NobleQwen3Engine {
         pos: u32,
         compute_logits: bool,
         argmax_dst_slot: u32,
+    ) -> u64 {
+        self.record_token_pass_inner(token_id, pos, compute_logits, argmax_dst_slot, false)
+    }
+
+    fn record_token_pass_inner(
+        &self,
+        token_id: Option<u32>,
+        pos: u32,
+        compute_logits: bool,
+        argmax_dst_slot: u32,
+        capture_attn_scores: bool,
     ) -> u64 {
         let cfg = &self.config;
         let eps_bits = cfg.rms_norm_eps.to_bits();
@@ -2122,6 +2219,7 @@ impl NobleQwen3Engine {
                     v_quant_q4,
                     k_fused_q4_batch,
                     gqa_attn,
+                    gqa_attn_score,
                     ..
                 } => {
                     self.dispatch_q4_gemv(*q_proj, cfg.q_dim, cfg.hidden_size, 0, 0);
@@ -2167,7 +2265,11 @@ impl NobleQwen3Engine {
                     }
 
                     let gqa_arg1 = if cfg.kv_quant_q4 { cfg.num_key_value_heads } else { cfg.kv_dim };
-                    self.vk.cmd_dispatch_pc4(gqa_pipe, gqa_attn[0], [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                    if capture_attn_scores && let Some(score_set) = gqa_attn_score {
+                        self.vk.cmd_dispatch_pc4(&self.pipe_gqa_flash8_q4kv_score, *score_set, [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                    } else {
+                        self.vk.cmd_dispatch_pc4(gqa_pipe, gqa_attn[0], [pos + 1, gqa_arg1, cfg.gqa_ratio_shift, attn_scale_bits], cfg.num_attention_heads, 1, 1);
+                    }
                     self.vk.cmd_barrier();
                     dispatches += 7;
                 }
@@ -2308,6 +2410,7 @@ impl NobleQwen3Engine {
                     fused_gate_up_b,
                     fused_down_b,
                     shared_experts,
+                    ..
                 } => {
                     // Window 1: router + shared_experts.fused_gate_up_swiglu IN PARALLEL (saves 1 barrier/layer)
                     if *router_is_bf16 {
@@ -2923,47 +3026,86 @@ impl NobleQwen3Engine {
                     router_b,
                     fused_gate_up_b,
                     fused_down_b,
+                    batched_gate_up,
+                    batched_down,
                     shared_experts,
                 } => {
                     let m_inter = cfg.moe_intermediate_size;
                     let top_k = cfg.num_experts_per_tok;
                     let rt_set = self.set_moe_router_topk.expect("moe router set");
-                    for b in 0..batch {
-                        if *router_is_bf16 {
-                            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, router_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(4), 1);
-                        } else {
-                            self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, router_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                    if let (Some(b_gu), Some(b_dn)) = (batched_gate_up, batched_down) {
+                        // Wave 16B: 1-Dispatch Batched Grouped MoE (`arch 31` + `arch 62` + `arch 63`)!
+                        // Replaces 4*B sequential MoE barriers/layer (64 barriers at B=16!) with 4 total barriers/layer.
+                        // Window 1: All B routers into disjoint 1024B-aligned brouter_t[b] + shared gate/up in parallel
+                        for &r_set in router_b.iter().take(batch) {
+                            if *router_is_bf16 {
+                                self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, r_set, [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(4), 1);
+                            } else {
+                                self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, r_set, [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                            }
                         }
-                        if b == 0
-                            && let Some(sh) = shared_experts
-                        {
+                        if let Some(sh) = shared_experts {
                             self.dispatch_q4_batch(sh.gate_proj, cfg.shared_intermediate_size, cfg.hidden_size, batch, 0, 0);
                             self.dispatch_q4_batch(sh.up_proj, cfg.shared_intermediate_size, cfg.hidden_size, batch, 0, 0);
                             dispatches += 2;
                         }
                         self.vk.cmd_barrier();
-                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_topk_router, rt_set, [cfg.num_experts, top_k, u32::from(cfg.norm_topk_prob), 0], 1, 1, 1);
-                        if b == 0
-                            && shared_experts.is_some()
-                        {
+                        // Window 2: 1-dispatch batched arch 31 Top-K router for ALL B tokens + shared SwiGLU in parallel
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_topk_router, rt_set, [cfg.num_experts, top_k, u32::from(cfg.norm_topk_prob), 0], b_u32, 1, 1);
+                        if shared_experts.is_some() {
                             let sw_n = cfg.shared_intermediate_size * b_u32;
                             self.vk.cmd_dispatch_pc4(&self.pipe_swiglu, self.set_shared_swiglu_16, [sw_n, 0, 0, 0], sw_n.div_ceil(256), 1, 1);
                             dispatches += 1;
                         }
                         self.vk.cmd_barrier();
-                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_fused_gate_up, fused_gate_up_b[b], [m_inter, cfg.hidden_size, 0, 0], 1, m_inter.div_ceil(8), top_k);
-                        if b == 0
-                            && let Some(sh) = shared_experts
-                        {
-                            // Accumulates bx += shared_down while fused_gate_up_b[0] writes bmlp_moe (disjoint buffers!)
+                        // Window 3: 1-dispatch batched arch 62 (all B x top_k gate+up+SwiGLU) + shared down_proj (disjoint bx!)
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_gate_up, *b_gu, [m_inter, cfg.hidden_size, top_k, 0], b_u32, m_inter.div_ceil(8), top_k);
+                        if let Some(sh) = shared_experts {
                             self.dispatch_q4_batch(sh.down_proj, cfg.hidden_size, cfg.shared_intermediate_size, batch, 1, 0);
                             dispatches += 1;
                         }
                         self.vk.cmd_barrier();
-                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_fused_down, fused_down_b[b], [cfg.hidden_size, m_inter, top_k, 1], 1, cfg.hidden_size.div_ceil(8), 1);
+                        // Window 4: 1-dispatch batched arch 63 weighted down_proj + residual accumulate into bx[0..B]
+                        self.vk.cmd_dispatch_pc4(&self.pipe_moe_batched_down, *b_dn, [cfg.hidden_size, m_inter, top_k, 1], b_u32, cfg.hidden_size.div_ceil(8), 1);
                         self.vk.cmd_barrier();
+                        dispatches += 2 + (batch as u64) + 3;
+                    } else {
+                        for b in 0..batch {
+                            if *router_is_bf16 {
+                                self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, router_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(4), 1);
+                            } else {
+                                self.vk.cmd_dispatch_pc4(&self.pipe_q8_gemv, router_b[b], [cfg.num_experts, cfg.hidden_size, 0, 0], 1, cfg.num_experts.div_ceil(2), 1);
+                            }
+                            if b == 0
+                                && let Some(sh) = shared_experts
+                            {
+                                self.dispatch_q4_batch(sh.gate_proj, cfg.shared_intermediate_size, cfg.hidden_size, batch, 0, 0);
+                                self.dispatch_q4_batch(sh.up_proj, cfg.shared_intermediate_size, cfg.hidden_size, batch, 0, 0);
+                                dispatches += 2;
+                            }
+                            self.vk.cmd_barrier();
+                            self.vk.cmd_dispatch_pc4(&self.pipe_moe_topk_router, rt_set, [cfg.num_experts, top_k, u32::from(cfg.norm_topk_prob), 0], 1, 1, 1);
+                            if b == 0
+                                && shared_experts.is_some()
+                            {
+                                let sw_n = cfg.shared_intermediate_size * b_u32;
+                                self.vk.cmd_dispatch_pc4(&self.pipe_swiglu, self.set_shared_swiglu_16, [sw_n, 0, 0, 0], sw_n.div_ceil(256), 1, 1);
+                                dispatches += 1;
+                            }
+                            self.vk.cmd_barrier();
+                            self.vk.cmd_dispatch_pc4(&self.pipe_moe_fused_gate_up, fused_gate_up_b[b], [m_inter, cfg.hidden_size, 0, 0], 1, m_inter.div_ceil(8), top_k);
+                            if b == 0
+                                && let Some(sh) = shared_experts
+                            {
+                                self.dispatch_q4_batch(sh.down_proj, cfg.hidden_size, cfg.shared_intermediate_size, batch, 1, 0);
+                                dispatches += 1;
+                            }
+                            self.vk.cmd_barrier();
+                            self.vk.cmd_dispatch_pc4(&self.pipe_moe_fused_down, fused_down_b[b], [cfg.hidden_size, m_inter, top_k, 1], 1, cfg.hidden_size.div_ceil(8), 1);
+                            self.vk.cmd_barrier();
+                        }
+                        dispatches += 2 + (batch as u64) * 4;
                     }
-                    dispatches += 2 + (batch as u64) * 4;
                 }
             }
         }
@@ -3041,14 +3183,40 @@ impl NobleQwen3Engine {
             };
 
             if drafts.is_empty() {
-                let nxt = self.decode_step(cur_tok, pos)?;
-                if stop_ids.contains(&nxt) {
-                    break;
+                // Wave 16D: Hybrid Suffix-Spec + Persistent GPU Burst-N fallback!
+                // On Vulkan M2 Ultra (`burst_n = 8`), non-matching tokens still get zero-fence-overhead
+                // multi-token burst decode while immediately re-checking suffix patterns after each burst.
+                let burst_n = self.configured_burst_n().min(rem).min(self.max_seq - pos);
+                if burst_n > 1 {
+                    let produced = self.decode_burst_n(cur_tok, pos, burst_n)?;
+                    let mut stopped = false;
+                    for nxt in produced {
+                        if stop_ids.contains(&nxt) {
+                            stopped = true;
+                            break;
+                        }
+                        gen_ids.push(nxt);
+                        history.push(nxt);
+                        cur_tok = nxt;
+                        pos += 1;
+                        if gen_ids.len() >= max_tokens || pos >= self.max_seq {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                } else {
+                    let nxt = self.decode_step(cur_tok, pos)?;
+                    if stop_ids.contains(&nxt) {
+                        break;
+                    }
+                    gen_ids.push(nxt);
+                    history.push(nxt);
+                    cur_tok = nxt;
+                    pos += 1;
                 }
-                gen_ids.push(nxt);
-                history.push(nxt);
-                cur_tok = nxt;
-                pos += 1;
                 continue;
             }
 
@@ -3483,6 +3651,226 @@ impl NobleQwen3Engine {
         Ok((gids, import_ms, decode_tok_s))
     }
 
+    /// Wave 16C Universal Cross-Silicon Disaggregated KV Prefill-Export (BOTH Absorbed MLA AND GQA Q4-KV!):
+    /// - Absorbed MLA (`mla_latent_absorb`): exports `35.07x`-compressed BLAKE3-sealed latent KV (`kind = "mla_latent"`).
+    /// - Dense/MoE GQA Q4-KV (`kv_quant_q4 && !is_mla`): runs real prefill and snapshots ALL `num_layers`
+    ///   of `(K_q4, K_meta, V_q4, V_meta)` (`5.33x` smaller than FP16 KV, `10.67x` smaller than FP32 KV),
+    ///   BLAKE3-sealing the complete multi-layer state (`kind = "gqa_q4"`).
+    pub fn prefill_export_kv(&self, prompt_ids: &[u32], quant: &str) -> Result<Value, String> {
+        if self.config.mla_latent_absorb && !self.mla_latent_offs.is_empty() {
+            let mut v = self.prefill_export_mla_latent(prompt_ids, quant)?;
+            v["kind"] = json!("mla_latent");
+            return Ok(v);
+        }
+        if !self.config.kv_quant_q4 || self.config.is_mla || self.k_q4_offs.is_empty() {
+            return Err("prefill_export_kv requires either absorbed MLA or GQA with --kv-quant q4".into());
+        }
+        if prompt_ids.is_empty() || prompt_ids.len() >= self.max_seq {
+            return Err(format!("invalid prompt_len={} (max_seq={})", prompt_ids.len(), self.max_seq));
+        }
+        let t_pf = Instant::now();
+        let first_tok = self.prefill_and_sample(prompt_ids)?;
+        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+        let num_layers = self.k_q4_offs.len();
+        let prompt_len = prompt_ids.len();
+        let k_blks = self.config.k_q4_blks_per_tok as usize;
+        let v_blks = self.config.v_q4_blks_per_tok as usize;
+        let kq_bytes = prompt_len * k_blks * 16;
+        let km_bytes = prompt_len * k_blks * 8;
+        let vq_bytes = prompt_len * v_blks * 16;
+        let vm_bytes = prompt_len * v_blks * 8;
+        let layer_wire = kq_bytes + km_bytes + vq_bytes + vm_bytes;
+        let mut wire = Vec::with_capacity(num_layers * layer_wire);
+        let mut scratch = vec![0u8; kq_bytes.max(vq_bytes).max(km_bytes).max(vm_bytes)];
+
+        for l in 0..num_layers {
+            self.vk.read_buf_bytes(&self.act_buf, self.k_q4_offs[l].0 as usize, &mut scratch[..kq_bytes]);
+            wire.extend_from_slice(&scratch[..kq_bytes]);
+            self.vk.read_buf_bytes(&self.act_buf, self.k_m4_offs[l].0 as usize, &mut scratch[..km_bytes]);
+            wire.extend_from_slice(&scratch[..km_bytes]);
+            self.vk.read_buf_bytes(&self.act_buf, self.v_q4_offs[l].0 as usize, &mut scratch[..vq_bytes]);
+            wire.extend_from_slice(&scratch[..vq_bytes]);
+            self.vk.read_buf_bytes(&self.act_buf, self.v_m4_offs[l].0 as usize, &mut scratch[..vm_bytes]);
+            wire.extend_from_slice(&scratch[..vm_bytes]);
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noble-gqa-q4-disagg-live-kv/v1:");
+        hasher.update(&(num_layers as u32).to_le_bytes());
+        hasher.update(&(prompt_len as u32).to_le_bytes());
+        hasher.update(&(k_blks as u32).to_le_bytes());
+        hasher.update(&(v_blks as u32).to_le_bytes());
+        hasher.update(&first_tok.to_le_bytes());
+        hasher.update(&wire);
+        let seal_b3 = hasher.finalize().to_hex().to_string();
+
+        let mut hex_out = String::with_capacity(wire.len() * 2);
+        for b in &wire {
+            use std::fmt::Write as _;
+            let _ = write!(hex_out, "{b:02x}");
+        }
+        let fp16_kv_bytes = num_layers
+            * prompt_len
+            * (self.config.num_key_value_heads as usize)
+            * (self.config.head_dim as usize)
+            * 4;
+        let ratio = (fp16_kv_bytes as f64) / (wire.len().max(1) as f64);
+
+        Ok(json!({
+            "schema": "noble-gqa-q4-disagg-live-kv/v1",
+            "kind": "gqa_q4",
+            "prefill_device": self.vk.device_name,
+            "prefill_backend": self.vk.backend_name(),
+            "quant": "q4",
+            "num_layers": num_layers,
+            "k_q4_blks_per_tok": k_blks,
+            "v_q4_blks_per_tok": v_blks,
+            "prompt_len": prompt_len,
+            "first_token": first_tok,
+            "prefill_ms": (prefill_ms * 100.0).round() / 100.0,
+            "wire_bytes": wire.len(),
+            "fp16_kv_bytes": fp16_kv_bytes,
+            "compression_ratio": (ratio * 100.0).round() / 100.0,
+            "seal_blake3": seal_b3,
+            "payload_hex": hex_out,
+        }))
+    }
+
+    /// Wave 16C Universal Cross-Silicon Disaggregated KV Import-and-Decode (BOTH MLA AND GQA Q4-KV!):
+    /// Verifies the BLAKE3 seal fail-closed (`FORBIDDEN:` on tamper), restores ALL `num_layers` directly
+    /// into this host's GPU KV memory, and decodes from `(first_token, pos = prompt_len)` with ZERO re-prefill!
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_kv_and_decode(
+        &self,
+        kind: &str,
+        num_layers: usize,
+        prompt_len: usize,
+        first_token: u32,
+        quant: &str,
+        wire: &[u8],
+        expected_seal_b3: &str,
+        max_tokens: usize,
+        stop_ids: &[u32],
+    ) -> Result<(Vec<u32>, f64, f64), String> {
+        let resolved_kind = if kind.is_empty() {
+            if self.config.mla_latent_absorb {
+                "mla_latent"
+            } else {
+                "gqa_q4"
+            }
+        } else {
+            kind
+        };
+        if resolved_kind == "mla_latent" {
+            return self.import_mla_latent_and_decode(
+                num_layers,
+                prompt_len,
+                first_token,
+                quant,
+                wire,
+                expected_seal_b3,
+                max_tokens,
+                stop_ids,
+            );
+        }
+        if resolved_kind != "gqa_q4" {
+            return Err(format!("unsupported disagg KV kind `{resolved_kind}`"));
+        }
+        if !self.config.kv_quant_q4 || self.config.is_mla || self.k_q4_offs.is_empty() {
+            return Err("import_kv_and_decode(gqa_q4) requires a GQA --kv-quant q4 engine".into());
+        }
+        if num_layers != self.k_q4_offs.len() {
+            return Err(format!(
+                "layer count mismatch: wire={num_layers} engine={}",
+                self.k_q4_offs.len()
+            ));
+        }
+        if prompt_len == 0 || prompt_len >= self.max_seq {
+            return Err(format!("invalid prompt_len={prompt_len}"));
+        }
+        let k_blks = self.config.k_q4_blks_per_tok as usize;
+        let v_blks = self.config.v_q4_blks_per_tok as usize;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noble-gqa-q4-disagg-live-kv/v1:");
+        hasher.update(&(num_layers as u32).to_le_bytes());
+        hasher.update(&(prompt_len as u32).to_le_bytes());
+        hasher.update(&(k_blks as u32).to_le_bytes());
+        hasher.update(&(v_blks as u32).to_le_bytes());
+        hasher.update(&first_token.to_le_bytes());
+        hasher.update(wire);
+        let actual_seal_b3 = hasher.finalize().to_hex().to_string();
+        if actual_seal_b3 != expected_seal_b3 {
+            return Err("FORBIDDEN: disaggregated GQA Q4-KV BLAKE3 seal mismatch".into());
+        }
+
+        let kq_bytes = prompt_len * k_blks * 16;
+        let km_bytes = prompt_len * k_blks * 8;
+        let vq_bytes = prompt_len * v_blks * 16;
+        let vm_bytes = prompt_len * v_blks * 8;
+        let layer_wire = kq_bytes + km_bytes + vq_bytes + vm_bytes;
+        let expected_wire = num_layers * layer_wire;
+        if wire.len() != expected_wire {
+            return Err(format!(
+                "GQA Q4-KV wire size mismatch: got={} expected={expected_wire}",
+                wire.len()
+            ));
+        }
+
+        let t_imp = Instant::now();
+        for l in 0..num_layers {
+            let base = l * layer_wire;
+            let mut cur = base;
+            self.vk.write_buf_bytes(&self.act_buf, self.k_q4_offs[l].0 as usize, &wire[cur..cur + kq_bytes]);
+            cur += kq_bytes;
+            self.vk.write_buf_bytes(&self.act_buf, self.k_m4_offs[l].0 as usize, &wire[cur..cur + km_bytes]);
+            cur += km_bytes;
+            self.vk.write_buf_bytes(&self.act_buf, self.v_q4_offs[l].0 as usize, &wire[cur..cur + vq_bytes]);
+            cur += vq_bytes;
+            self.vk.write_buf_bytes(&self.act_buf, self.v_m4_offs[l].0 as usize, &wire[cur..cur + vm_bytes]);
+        }
+        let import_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dec = Instant::now();
+        let mut gids = Vec::with_capacity(max_tokens);
+        if !stop_ids.contains(&first_token) && max_tokens > 0 {
+            gids.push(first_token);
+            let mut cur_tok = first_token;
+            let mut pos = prompt_len;
+            let burst_cfg = self.configured_burst_n();
+            while gids.len() < max_tokens && pos < self.max_seq {
+                let rem = (max_tokens - gids.len()).min(self.max_seq - pos);
+                let step_n = burst_cfg.min(rem);
+                let produced = self.decode_burst_n(cur_tok, pos, step_n)?;
+                let mut stopped = false;
+                for tok in produced {
+                    if stop_ids.contains(&tok) {
+                        stopped = true;
+                        break;
+                    }
+                    gids.push(tok);
+                    cur_tok = tok;
+                    pos += 1;
+                    if gids.len() >= max_tokens || pos >= self.max_seq {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let decoded = gids.len().saturating_sub(1);
+        let decode_tok_s = if dec_s > 0.0 && decoded > 0 {
+            (decoded as f64) / dec_s
+        } else {
+            0.0
+        };
+        Ok((gids, import_ms, decode_tok_s))
+    }
+
     /// Wave 14: High-throughput `B <= 64` chunked streaming prefill with hardware O(1) ring-wrap
     /// (`ring_cfg = (ring_start << 16) | ring_mask`, or `0` for exact linear prefill).
     /// Executes all `B` tokens across every layer in ONE single GPU submit / cached CUDA Graph
@@ -3731,6 +4119,15 @@ impl NobleQwen3Engine {
                 ("noble_k_norm_rope_q4_write_fused", 4)
             }
             NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT => ("noble_kv_q4_promote_slot", 4),
+            NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128 => {
+                ("noble_gqa_attn_flash8_q4kv_score_d128", 7)
+            }
+            NFAT_ARCH_BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4 => {
+                ("noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16", 9)
+            }
+            NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4 => {
+                ("noble_moe_batched_down_reduce_q4_uvec4_bf16", 7)
+            }
             other => {
                 return Err(format!(
                     "arch_id={other} is not a hot-swappable active pipeline leaf"
@@ -3773,6 +4170,13 @@ impl NobleQwen3Engine {
                 self.pipe_k_norm_rope_q4_fused = new_pipe
             }
             NFAT_ARCH_BOREALIS_KV_Q4_PROMOTE_SLOT => self.pipe_kv_q4_promote = new_pipe,
+            NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128 => {
+                self.pipe_gqa_flash8_q4kv_score = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4 => {
+                self.pipe_moe_batched_gate_up = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4 => self.pipe_moe_batched_down = new_pipe,
             _ => unreachable!(),
         }
         Ok(entry_name.to_string())
@@ -3824,6 +4228,316 @@ impl NobleQwen3Engine {
         self.total_noble_dispatches
             .fetch_add(dispatches, Ordering::Relaxed);
         Ok(dispatches)
+    }
+
+    /// Wave 16A True GPU Softmax Attention-Mass Scorer (`arch 61`):
+    /// Executes `query_tokens` at temporary slots starting at `query_start_pos`, captures exact
+    /// normalized softmax probabilities `p[qh, t]` (`sum_t p = 1.0`) across all strided scored layers
+    /// via `arch 61` (`noble_gqa_attn_flash8_q4kv_score_d128`), and returns per-slot total attention mass!
+    pub fn score_kv_slots_attn_gpu(
+        &self,
+        query_tokens: &[u32],
+        query_start_pos: u32,
+    ) -> Result<Vec<f32>, String> {
+        if self.attn_score_layers.is_empty() {
+            return Err("score_kv_slots_attn_gpu requires dense GQA with --kv-quant q4".into());
+        }
+        if query_tokens.is_empty() || (query_start_pos as usize) + query_tokens.len() > self.max_seq
+        {
+            return Err("score_kv_slots_attn_gpu out of max_seq bounds".into());
+        }
+        let n_q = query_tokens.len();
+        let mut score_points = Vec::with_capacity(2);
+        if n_q >= 4 {
+            score_points.push((n_q * 2) / 3);
+        }
+        score_points.push(n_q - 1);
+
+        let final_seq_len = (query_start_pos as usize) + n_q;
+        let num_qh = self.config.num_attention_heads as usize;
+        let num_sl = self.attn_score_layers.len();
+        let mut mass = vec![0.0f32; final_seq_len];
+        let mut scratch = vec![0u8; num_qh * final_seq_len * 4];
+
+        let mut cursor = 0usize;
+        for &sp in &score_points {
+            self.vk.begin_cmd()?;
+            let mut dispatches = 0u64;
+            for (i, &tok) in query_tokens[cursor..=sp].iter().enumerate() {
+                let idx = cursor + i;
+                dispatches += self.record_token_pass_inner(
+                    Some(tok),
+                    query_start_pos + (idx as u32),
+                    false,
+                    0,
+                    idx == sp,
+                );
+            }
+            self.vk.end_and_submit()?;
+            self.total_noble_dispatches
+                .fetch_add(dispatches, Ordering::Relaxed);
+
+            let cur_seq_len = (query_start_pos as usize) + sp + 1;
+            let bytes = num_qh * cur_seq_len * 4;
+            for sl in 0..num_sl {
+                let off = self.attn_scores_offset + sl * self.attn_score_layer_stride_bytes;
+                self.vk.read_buf_bytes(&self.act_buf, off, &mut scratch[..bytes]);
+                for qh in 0..num_qh {
+                    let row_b = qh * cur_seq_len * 4;
+                    for (t, slot_m) in mass.iter_mut().enumerate().take(cur_seq_len) {
+                        let b = row_b + t * 4;
+                        let p = f32::from_le_bytes([
+                            scratch[b],
+                            scratch[b + 1],
+                            scratch[b + 2],
+                            scratch[b + 3],
+                        ]);
+                        if p.is_finite() {
+                            *slot_m += p;
+                        }
+                    }
+                }
+            }
+            cursor = sp + 1;
+        }
+        Ok(mass)
+    }
+
+    /// Wave 16A Live Oversized-Prompt Inference with True GPU Attention-Score Heavy-Hitter Eviction:
+    /// Streams any prompt exceeding `budget` (up to `self.max_seq`) through a Sink + Dynamic Landmark +
+    /// Circular Ring Q4-KV buffer, scores every ring lap with REAL GPU softmax attention mass (`arch 61`)
+    /// probed by the prompt's trailing question, promotes the highest-attention spans on-GPU into the
+    /// protected landmark bank via `arch 60`, and answers with zero OOM / zero length failure!
+    pub fn prefill_oversized_prompt_attn_evict(
+        &self,
+        prompt_ids: &[u32],
+        budget_override: Option<usize>,
+        max_tokens: usize,
+        stop_ids: &[u32],
+    ) -> Result<(Vec<u32>, Value), String> {
+        if !self.config.kv_quant_q4
+            || self.config.is_mla
+            || self.config.is_moe
+            || !self.config.has_qk_norm
+            || self.attn_score_layers.is_empty()
+        {
+            return Err(
+                "prefill_oversized_prompt_attn_evict requires dense QK-norm GQA with --kv-quant q4"
+                    .into(),
+            );
+        }
+        let budget = budget_override
+            .unwrap_or(self.max_seq)
+            .clamp(256, self.max_seq);
+        let (ring_start, ring_size) = if budget >= 2048 {
+            (1024usize, 1024usize)
+        } else if budget >= 1024 {
+            (384usize, 256usize)
+        } else if budget >= 512 {
+            (192usize, 128usize)
+        } else {
+            (96usize, 64usize)
+        };
+        let ring_mask = (ring_size - 1) as u32;
+        let sink_len = (ring_start / 4).clamp(16, 128);
+        let tail_space = budget.saturating_sub(ring_start + ring_size);
+        let answer_reserve = max_tokens.min(tail_space / 2).max(24);
+        let max_tail = tail_space.saturating_sub(answer_reserve).max(16);
+        let tail_len = max_tail
+            .min(prompt_ids.len().saturating_sub(ring_start))
+            .max(16)
+            .min(prompt_ids.len());
+        if prompt_ids.len() <= ring_start + tail_len {
+            return Err("prompt fits within budget without eviction".into());
+        }
+
+        let body_end = prompt_ids.len() - tail_len;
+        let prefix_tokens = &prompt_ids[..ring_start];
+        let body_tokens = &prompt_ids[ring_start..body_end];
+        let tail_tokens = &prompt_ids[body_end..];
+        let probe_tokens = if tail_tokens.len() > 64 {
+            &tail_tokens[tail_tokens.len() - 64..]
+        } else {
+            tail_tokens
+        };
+        let span_len = if ring_size >= 256 { 32usize } else { 24usize };
+
+        let t_pf = Instant::now();
+        // 1. Prefill protected prefix [0..ring_start) linearly so every slot holds valid K/V
+        let mut p_off = 0usize;
+        while p_off < prefix_tokens.len() {
+            let take = (prefix_tokens.len() - p_off).min(MAX_STREAM_CHUNK);
+            self.stream_prefill_chunk(
+                &prefix_tokens[p_off..p_off + take],
+                p_off as u32,
+                p_off as u32,
+                0,
+                0,
+                (p_off + take) as u32,
+            )?;
+            p_off += take;
+        }
+
+        // 2. Stream body through circular ring [ring_start .. ring_start + ring_size), scoring each
+        //    lap with true GPU softmax attention (`arch 61`) before wrap-around and promoting peak
+        //    attention-mass spans on-GPU into [sink_len .. ring_start) via `arch 60`!
+        let mut lm_cursor = sink_len;
+        let mut ring_cursor = 0usize;
+        let mut lap_filled = 0usize;
+        let mut laps_scored = 0usize;
+        let mut promoted_spans = 0usize;
+        let mut promoted_slots_total = 0usize;
+        let mut promote_gpu_dispatches = 0u64;
+        let mut peak_span_mass = 0.0f32;
+        let mut active_len = ring_start;
+
+        let mut b_off = 0usize;
+        while b_off < body_tokens.len() {
+            let space_in_lap = ring_size - lap_filled;
+            let take = (body_tokens.len() - b_off)
+                .min(MAX_STREAM_CHUNK)
+                .min(space_in_lap);
+            let rope_base = (ring_start + ring_cursor) as u32;
+            active_len = (ring_start + ring_size).min(active_len + take);
+            self.stream_prefill_chunk(
+                &body_tokens[b_off..b_off + take],
+                rope_base,
+                ring_cursor as u32,
+                ring_start as u32,
+                ring_mask,
+                active_len as u32,
+            )?;
+            b_off += take;
+            ring_cursor = (ring_cursor + take) & (ring_size - 1);
+            lap_filled += take;
+
+            // Right before the next lap overwrites [ring_start .. ring_start + ring_size),
+            // score all ring slots with TRUE GPU softmax attention mass (`arch 61`) and promote
+            // the highest-attention contiguous span(s) on-GPU via `arch 60`!
+            if lap_filled >= ring_size && b_off < body_tokens.len() {
+                let mass =
+                    self.score_kv_slots_attn_gpu(probe_tokens, (ring_start + ring_size) as u32)?;
+                laps_scored += 1;
+
+                // Promote top 2 non-overlapping highest-attention spans per full lap
+                let mut ring_scores = mass[ring_start..ring_start + ring_size].to_vec();
+                let spans_per_lap = if ring_size >= 256 { 2 } else { 1 };
+                for _ in 0..spans_per_lap {
+                    let mut best_start = 0usize;
+                    let mut best_sum = -1.0f32;
+                    let max_start = ring_size.saturating_sub(span_len);
+                    for s in 0..=max_start {
+                        let sum: f32 = ring_scores[s..s + span_len].iter().sum();
+                        if sum > best_sum {
+                            best_sum = sum;
+                            best_start = s;
+                        }
+                    }
+                    if best_sum > 0.0 {
+                        if best_sum > peak_span_mass {
+                            peak_span_mass = best_sum;
+                        }
+                        if lm_cursor + span_len > ring_start {
+                            lm_cursor = sink_len;
+                        }
+                        if lm_cursor + span_len <= ring_start {
+                            promote_gpu_dispatches += self.promote_kv_slots_gpu(
+                                best_start as u32,
+                                lm_cursor as u32,
+                                span_len as u32,
+                                ring_start as u32,
+                                ring_mask,
+                            )?;
+                            lm_cursor += span_len;
+                            promoted_spans += 1;
+                            promoted_slots_total += span_len;
+                        }
+                        // Zero out promoted span so 2nd span finds a distinct heavy hitter
+                        for slot in &mut ring_scores[best_start..best_start + span_len] {
+                            *slot = 0.0;
+                        }
+                    }
+                }
+                lap_filled = 0;
+            }
+        }
+        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Prefill trailing question at [ring_start + ring_size ..) & decode answer with Burst-N!
+        let query_start = ring_start + ring_size;
+        let t_dec = Instant::now();
+        self.vk.begin_cmd()?;
+        let last_q = tail_tokens.len() - 1;
+        let mut q_disp = 0u64;
+        for (i, &tok) in tail_tokens.iter().enumerate() {
+            q_disp += self.record_token_pass(tok, (query_start + i) as u32, i == last_q);
+        }
+        self.vk.end_and_submit()?;
+        self.total_noble_dispatches
+            .fetch_add(q_disp, Ordering::Relaxed);
+
+        let first_tok = self.read_argmax_token();
+        let mut gids = Vec::with_capacity(max_tokens);
+        if !stop_ids.contains(&first_tok) && max_tokens > 0 {
+            gids.push(first_tok);
+            let mut cur_tok = first_tok;
+            let mut pos = query_start + tail_tokens.len();
+            let burst_cfg = self.configured_burst_n();
+            while gids.len() < max_tokens && pos < budget {
+                let rem = (max_tokens - gids.len()).min(budget - pos);
+                let step_n = burst_cfg.min(rem);
+                let produced = self.decode_burst_n(cur_tok, pos, step_n)?;
+                let mut stopped = false;
+                for tok in produced {
+                    if stop_ids.contains(&tok) {
+                        stopped = true;
+                        break;
+                    }
+                    gids.push(tok);
+                    cur_tok = tok;
+                    pos += 1;
+                    if gids.len() >= max_tokens || pos >= budget {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let dec_toks = gids.len().saturating_sub(1);
+        let decode_tok_s = if dec_s > 0.0 && dec_toks > 0 {
+            (dec_toks as f64) / dec_s
+        } else {
+            0.0
+        };
+        let comp_x = (prompt_ids.len() as f64) / (budget as f64);
+
+        Ok((
+            gids,
+            json!({
+                "eviction_active": true,
+                "scorer": "arch61_gpu_softmax_attention_mass",
+                "promoter": "arch60_on_gpu_kv_q4_promote_slot",
+                "scored_layers": self.attn_score_layers,
+                "prompt_tokens": prompt_ids.len(),
+                "kv_budget_slots": budget,
+                "sink_slots": sink_len,
+                "ring_start": ring_start,
+                "ring_size": ring_size,
+                "tail_query_tokens": tail_tokens.len(),
+                "laps_scored": laps_scored,
+                "promoted_spans": promoted_spans,
+                "promoted_slots_total": promoted_slots_total,
+                "promote_gpu_dispatches": promote_gpu_dispatches,
+                "peak_span_attention_mass": (f64::from(peak_span_mass) * 10000.0).round() / 10000.0,
+                "compression_x": (comp_x * 100.0).round() / 100.0,
+                "prefill_ms": (prefill_ms * 10.0).round() / 10.0,
+                "decode_tok_s": (decode_tok_s * 100.0).round() / 100.0,
+            }),
+        ))
     }
 
     /// Count NaN/Inf values in the live GPU hidden state `bx[0..H]` (real numerical health probe).
