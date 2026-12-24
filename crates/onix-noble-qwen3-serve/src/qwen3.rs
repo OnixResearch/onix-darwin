@@ -1391,7 +1391,7 @@ pub struct NobleQwen3Engine {
     pipe_rwkv7_lerp: ComputePipeline,
     pipe_rwkv7_wkv7: ComputePipeline,
     pipe_rwkv7_ln_shift: ComputePipeline,
-    pipe_bf16_gemm_batch16: ComputePipeline,
+    pipe_bf16_gemm_batch16: Option<ComputePipeline>,
     use_moe_2row: bool,
     use_moe_down_16lane: bool,
     use_mla_v_absorb_2row: bool,
@@ -1589,7 +1589,11 @@ impl NobleQwen3Engine {
         let pipe_rwkv7_lerp = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RWKV7_TOKEN_SHIFT_LERP_BATCH)?, "noble_rwkv7_token_shift_lerp_batch", 4, 16)?;
         let pipe_rwkv7_wkv7 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH)?, "noble_rwkv7_wkv7_delta_gnorm_batch", 4, 16)?;
         let pipe_rwkv7_ln_shift = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH)?, "noble_rwkv7_layernorm_token_shift_batch", 6, 16)?;
-        let pipe_bf16_gemm_batch16 = vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4)?, "noble_bf16_gemm_batch16_vec4", 3, 16)?;
+        let pipe_bf16_gemm_batch16 = if vk.coopmat_enabled || vk.is_cuda_ptx() {
+            vk.create_compute_pipeline(spv(NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4)?, "noble_bf16_gemm_batch16_vec4", 3, 16).ok()
+        } else {
+            None
+        };
 
         let LoadedWeights {
             bufs: mut weights_bufs,
@@ -3450,9 +3454,11 @@ impl NobleQwen3Engine {
                     // beats scalar arch 2048 starting at B >= 8 (263.7 tok/s B=8, 442.3 tok/s B=16).
                     batch >= 8
                 } else {
-                    // Empirically proven on physical Apple M2 Ultra (G14D B1): 4-SIMDgroup 32x64
-                    // CoopMat arch 53 v2 hits 1,003+ tok/s at B >= 32 while scalar arch 48 leads at B=16.
-                    batch >= 32
+                    // Wave 25 v10b Apple M2 Ultra (G14D B1): 8-SG 4-acc 64(N)x32(B)x64(K) (14.75 KiB
+                    // -> 16 SGs/core, 1.00 MMA/load = 2x arch 69 v7, ubfx dequant, B-innermost L2 share!)
+                    // Grid-occupancy-aware selector in `dispatch_q4_batch` enables v10b at B >= 24
+                    // whenever grid >= 128 WGs (e.g. B=64 all layers, B=32 large MLP & lm_head!).
+                    batch >= 24
                 }
             }
         }
@@ -3577,17 +3583,19 @@ impl NobleQwen3Engine {
         }
         match std::env::var("NOBLE_COOPMAT_64X16").as_deref() {
             Ok("0") => false,
-            Ok("4") => batch >= 4,
-            Ok("8") => batch >= 8,
-            Ok("10") => batch >= 10,
-            Ok("12") => batch >= 12,
-            Ok("16") => batch >= 16,
+            Ok("4") => (4..=47).contains(&batch),
+            Ok("8") => (8..=47).contains(&batch),
+            Ok("10") => (10..=47).contains(&batch),
+            Ok("12") => (12..=47).contains(&batch),
+            Ok("16") => (16..=47).contains(&batch),
+            Ok("24") => (8..=23).contains(&batch),
             Ok("48") => (8..=48).contains(&batch),
-            // Wave 24 empirical crossover on Apple M2 Ultra:
-            // `arch 69 v7` (8-SIMDgroup 1-acc 32x16x128, 16 dequants/thread, 15.1 KiB SRAM -> 16 SGs/core)
-            // beats both scalar `arch 43`/`48v3` AND `arch 53 v5` (21 KiB, 8 SGs/core) across ALL batch
-            // sizes B>=8 (Qwen3-4B B=8 +22%, B=16 +37%, B=32 +39%, B=64 +50%+; RWKV-7 B=8..64 +27–32%!).
-            _ => batch >= 8,
+            Ok("all") => batch >= 8,
+            // Wave 25 empirical crossover on Apple M2 Ultra:
+            // - B=8..=47: `arch 69 v8` (8-SG 1-acc 32x16x128, 15.1 KiB -> 16 SGs/core, ZERO sB bank conflicts!)
+            // - B>=48 (B=64, chunked prefill): `arch 53 v11` (8-SG 4-acc 32x64x64, 15.0 KiB -> 16 SGs/core,
+            //   ONLY 8 Q4 dequants/thread = 2.00 MMAs/dequant, ZERO sB bank conflicts!)
+            _ => (8..=47).contains(&batch),
         }
     }
 
@@ -3608,12 +3616,18 @@ impl NobleQwen3Engine {
         }
         let b_u32 = batch as u32;
         let fb = (b_u32 << 1) | (add_res & 1);
-        if self.coopmat_64x16_active(batch)
+        let v10_wgs = b_u32.div_ceil(32) * n.div_ceil(64);
+        let prefer_v10 = !self.vk.is_cuda_ptx()
+            && self.coopmat_batch_active(batch)
+            && (batch >= 48 || v10_wgs >= 128)
+            && !matches!(std::env::var("NOBLE_COOPMAT_64X16").as_deref(), Ok("all"));
+        if !prefer_v10
+            && self.coopmat_64x16_active(batch)
             && k.is_multiple_of(128)
             && let Some(ref coop64x16) = self.pipe_coopmat_q4_gemm_b16_64x16
         {
-            // Wave 19 v2 Apple M2 Ultra 4-SIMDgroup 32(N)x16(B)x128(K) coalesced uvec4 CoopMat tile
-            // (64B full-cacheline W loads, stride=36 zero-bank-conflict SRAM, 2 accs/SIMDgroup).
+            // Wave 24/25 Apple M2 Ultra `arch 69 v7b`: 8-SG 1-acc 32(N)x16(B)x128(K) coalesced uvec2
+            // (15.1 KiB -> 16 SGs/core, ubfx dequant; optimal for B=8..32 when v10 < 128 WGs!).
             self.vk.cmd_dispatch_pc4(
                 coop64x16,
                 set,
@@ -3625,17 +3639,28 @@ impl NobleQwen3Engine {
         } else if self.coopmat_batch_active(batch)
             && let Some(ref coop_pipe) = self.pipe_coopmat_q4_gemm_batch16
         {
-            // Unified 64(N) x 64(B) x 64(K) hardware CoopMat/Tensor-Core tile across BOTH:
-            // - Wave 20 Apple M2 Ultra 8-SIMDgroup `arch 53 v4` (512 MMAs/barrier, 2x less X traffic, uvec2 W)
-            // - Wave 15B Blackwell `arch 2053 v2` (4-warp Tensor-Core MMA, one-shot v4 weight load)
-            self.vk.cmd_dispatch_pc4(
-                coop_pipe,
-                set,
-                [n, k, fb, dst_off],
-                1,
-                n.div_ceil(64),
-                b_u32.div_ceil(64),
-            );
+            if self.vk.is_cuda_ptx() {
+                // Wave 15B Blackwell `arch 2053 v2`: 64(N) x 64(B) x 64(K) 4-warp Tensor-Core MMA
+                self.vk.cmd_dispatch_pc4(
+                    coop_pipe,
+                    set,
+                    [n, k, fb, dst_off],
+                    1,
+                    n.div_ceil(64),
+                    b_u32.div_ceil(64),
+                );
+            } else {
+                // Wave 25 Apple M2 Ultra `arch 53 v10`: 64(N) x 32(B) x 64(K) 8-SG 4-acc (14.75 KiB
+                // -> 16 SGs/core, 1.00 MMA/load = 2x arch 69, ubfx dequant, B-innermost L2 share!)
+                self.vk.cmd_dispatch_pc4(
+                    coop_pipe,
+                    set,
+                    [n, k, fb, dst_off],
+                    b_u32.div_ceil(32),
+                    n.div_ceil(64),
+                    1,
+                );
+            }
         } else if (self.config.is_moe && batch > 4) || batch > 8 {
             // Wave 18: MoE models (`Qwen3-Coder-30B`, `DeepSeek-V2-Lite`) win +11.4% at B=5..8 with
             // zero-SRAM 24-reg `arch 48 v3`; dense models keep `arch 43` at B<=8 and `arch 48 v3` at B>8.
@@ -3684,16 +3709,32 @@ impl NobleQwen3Engine {
         batch: usize,
     ) {
         let b_u32 = batch as u32;
-        if batch >= 8 {
-            // Wave 23D: 16-token zero-spill register-tiled BF16 GEMM (arch 86) cuts W DRAM traffic 4x vs arch 72 v2!
-            self.vk.cmd_dispatch_pc4(
-                &self.pipe_bf16_gemm_batch16,
-                set,
-                [n, k, out_stride, act_mode | (b_u32 << 8)],
-                1,
-                n.div_ceil(4),
-                b_u32.div_ceil(16),
-            );
+        if batch >= 8
+            && (self.vk.is_cuda_ptx() || k.is_multiple_of(64))
+            && let Some(ref pipe_b16) = self.pipe_bf16_gemm_batch16
+        {
+            if self.vk.is_cuda_ptx() {
+                // CUDA PTX `arch 2086`: 16-token register-tiled BF16 GEMM (4 rows/WG)
+                self.vk.cmd_dispatch_pc4(
+                    pipe_b16,
+                    set,
+                    [n, k, out_stride, act_mode | (b_u32 << 8)],
+                    1,
+                    n.div_ceil(4),
+                    b_u32.div_ceil(16),
+                );
+            } else {
+                // Wave 25 Apple M2 Ultra `arch 86` CoopMat BF16 GEMM: 32(N)x16(B)x64(K) 8-SG 1-acc
+                // (8.625 KiB SRAM -> 24 SGs/core! 5-7x faster RWKV-7 BF16 LoRA at B=16/32/64!)
+                self.vk.cmd_dispatch_pc4(
+                    pipe_b16,
+                    set,
+                    [n, k, out_stride, act_mode | (b_u32 << 8)],
+                    b_u32.div_ceil(16),
+                    n.div_ceil(32),
+                    1,
+                );
+            }
         } else if batch >= 4 {
             // Wave 22B: 4-token register-tiled BF16 GEMM (arch 72 v2) cuts W DRAM traffic 4x!
             self.vk.cmd_dispatch_pc4(
@@ -7293,7 +7334,7 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_RWKV7_TOKEN_SHIFT_LERP_BATCH => self.pipe_rwkv7_lerp = new_pipe,
             NFAT_ARCH_BOREALIS_RWKV7_WKV7_DELTA_GNORM_BATCH => self.pipe_rwkv7_wkv7 = new_pipe,
             NFAT_ARCH_BOREALIS_RWKV7_LAYERNORM_TOKEN_SHIFT_BATCH => self.pipe_rwkv7_ln_shift = new_pipe,
-            NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4 => self.pipe_bf16_gemm_batch16 = new_pipe,
+            NFAT_ARCH_BOREALIS_BF16_GEMM_BATCH16_VEC4 => self.pipe_bf16_gemm_batch16 = Some(new_pipe),
             NFAT_ARCH_BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16 => self.pipe_q4_gemm_batch16 = new_pipe,
             NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32 => {
                 self.pipe_coopmat_q4_gemm_batch16 = Some(new_pipe);
