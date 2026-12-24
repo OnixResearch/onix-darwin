@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use onix_darwin_core::noble_npkg_amx::{
     NFAT_ARCH_BOREALIS_ARGMAX_VEC4_F32, NFAT_ARCH_BOREALIS_BF16_GEMV_VEC4,
+    NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32,
     NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_BATCH16_F32, NFAT_ARCH_BOREALIS_EMBED_Q4,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_D64, NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128,
     NFAT_ARCH_BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128,
@@ -1126,6 +1127,7 @@ pub struct NobleQwen3Engine {
     pipe_q4_gemm_batch: ComputePipeline,
     pipe_q4_gemm_batch16: ComputePipeline,
     pipe_coopmat_q4_gemm_batch16: Option<ComputePipeline>,
+    pipe_coopmat_q4_gemm_b16_64x16: Option<ComputePipeline>,
     pipe_rmsnorm_reg_vec4_2048: ComputePipeline,
     pipe_rmsnorm_reg_vec4_2560: ComputePipeline,
     pipe_rmsnorm_reg_vec4_4096: ComputePipeline,
@@ -1267,6 +1269,22 @@ impl NobleQwen3Engine {
                 Ok(p) => Some(p),
                 Err(e) => {
                     eprintln!("[onix-noble-qwen3-serve] CoopMat arch_id=53 pipeline unavailable ({e}); using scalar arch_id=48");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let pipe_coopmat_q4_gemm_b16_64x16 = if vk.coopmat_enabled {
+            match vk.create_compute_pipeline(
+                spv(NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32)?,
+                "noble_coopmat_q4_gemm_b16_64x16_f32",
+                5,
+                16,
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("[onix-noble-qwen3-serve] CoopMat arch_id=69 (64x16) pipeline unavailable ({e})");
                     None
                 }
             }
@@ -2251,6 +2269,7 @@ impl NobleQwen3Engine {
             pipe_q4_gemm_batch,
             pipe_q4_gemm_batch16,
             pipe_coopmat_q4_gemm_batch16,
+            pipe_coopmat_q4_gemm_b16_64x16,
             pipe_rmsnorm_reg_vec4_2048,
             pipe_rmsnorm_reg_vec4_2560,
             pipe_rmsnorm_reg_vec4_4096,
@@ -2411,6 +2430,24 @@ impl NobleQwen3Engine {
     }
 
     #[inline]
+    fn coopmat_64x16_active(&self, batch: usize) -> bool {
+        if self.vk.is_cuda_ptx() || self.pipe_coopmat_q4_gemm_b16_64x16.is_none() {
+            return false;
+        }
+        match std::env::var("NOBLE_COOPMAT_64X16").as_deref() {
+            Ok("0") => false,
+            Ok("4") => (4..32).contains(&batch),
+            Ok("8") => (8..32).contains(&batch),
+            Ok("10") => (10..32).contains(&batch),
+            Ok("12") => (12..32).contains(&batch),
+            Ok("16") => (16..32).contains(&batch),
+            // Wave 19 v3 empirical crossover on Apple M2 Ultra: scalar arch 43/48v3 leads at B<=8,
+            // arch 69 v3 (32x16x128 uvec4 CoopMat, stride=132/36, FP16 dequant) wins +27..+68% at B=10..31!
+            _ => (10..32).contains(&batch),
+        }
+    }
+
+    #[inline]
     fn dispatch_q4_batch(
         &self,
         set: VkDescriptorSet,
@@ -2422,7 +2459,21 @@ impl NobleQwen3Engine {
     ) {
         let b_u32 = batch as u32;
         let fb = (b_u32 << 1) | (add_res & 1);
-        if self.coopmat_batch_active(batch)
+        if self.coopmat_64x16_active(batch)
+            && k.is_multiple_of(128)
+            && let Some(ref coop64x16) = self.pipe_coopmat_q4_gemm_b16_64x16
+        {
+            // Wave 19 v2 Apple M2 Ultra 4-SIMDgroup 32(N)x16(B)x128(K) coalesced uvec4 CoopMat tile
+            // (64B full-cacheline W loads, stride=36 zero-bank-conflict SRAM, 2 accs/SIMDgroup).
+            self.vk.cmd_dispatch_pc4(
+                coop64x16,
+                set,
+                [n, k, fb, dst_off],
+                1,
+                n.div_ceil(32),
+                b_u32.div_ceil(16),
+            );
+        } else if self.coopmat_batch_active(batch)
             && let Some(ref coop_pipe) = self.pipe_coopmat_q4_gemm_batch16
         {
             let (ny, tz) = if self.vk.is_cuda_ptx() {
@@ -4107,7 +4158,7 @@ impl NobleQwen3Engine {
             "is_moe": self.config.is_moe,
             "moe_expert_bits": self.config.moe_expert_bits,
             "coopmat_enabled": self.config.coopmat_enabled,
-            "coopmat_active_b16": self.coopmat_batch_active(16),
+            "coopmat_active_b16": self.coopmat_batch_active(16) || self.coopmat_64x16_active(16),
             "kv_quant": "q4",
             "prompt_tokens": prompt_ids.len(),
             "results": results
@@ -4910,6 +4961,9 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4 => {
                 ("noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16", 8)
             }
+            NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32 => {
+                ("noble_coopmat_q4_gemm_b16_64x16_f32", 5)
+            }
             other => {
                 return Err(format!(
                     "arch_id={other} is not a hot-swappable active pipeline leaf"
@@ -4971,6 +5025,9 @@ impl NobleQwen3Engine {
             NFAT_ARCH_BOREALIS_MLA_V_ABSORB_2ROW_BF16 => self.pipe_mla_v_absorb_2row = new_pipe,
             NFAT_ARCH_BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4 => {
                 self.pipe_fused_gate_up_swiglu_8lane_2row = new_pipe
+            }
+            NFAT_ARCH_BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_F32 => {
+                self.pipe_coopmat_q4_gemm_b16_64x16 = Some(new_pipe);
             }
             _ => unreachable!(),
         }
