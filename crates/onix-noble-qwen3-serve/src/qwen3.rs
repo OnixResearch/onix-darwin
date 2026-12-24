@@ -3721,9 +3721,9 @@ impl NobleQwen3Engine {
                     1,
                 );
             }
-        } else if (self.config.is_moe && batch > 4) || batch > 8 {
-            // Wave 18: MoE models (`Qwen3-Coder-30B`, `DeepSeek-V2-Lite`) win +11.4% at B=5..8 with
-            // zero-SRAM 24-reg `arch 48 v3`; dense models keep `arch 43` at B<=8 and `arch 48 v3` at B>8.
+        } else if batch > 4 {
+            // Wave 27: Single-weight-pass Wave-27 v4 unrolled 2-way ILP `arch 48` for B=5..16
+            // (eliminates `arch 43`'s grid.z=2 double weight read for dense B=5..8 too!).
             self.vk.cmd_dispatch_pc4(
                 &self.pipe_q4_gemm_batch16,
                 set,
@@ -3738,7 +3738,7 @@ impl NobleQwen3Engine {
                 set,
                 [n, k, fb, dst_off],
                 1,
-                n.div_ceil(4),
+                n.div_ceil(8),
                 b_u32.div_ceil(4),
             );
         }
@@ -6271,9 +6271,9 @@ impl NobleQwen3Engine {
         }
     }
 
-    /// Wave 2: Zero-GPU-Submit Suffix-Draft Speculative Decoding (`propose_suffix_draft` +
-    /// single-pass `arch_id = 43 + 44 + 45` causal batch verify). Zero overhead when no suffix matches,
-    /// and 100% Lean-proven exact greedy parity when suffix patterns match!
+    /// Wave 2+27: Zero-GPU-Submit Suffix-Draft Speculative Decoding (`propose_suffix_draft` +
+    /// single-pass `arch_id = 43 v2 / 48 v4 + 44 + 45` causal batch verify). Supports both
+    /// non-streaming and live SSE streaming via `on_token` callback!
     pub fn suffix_speculative_generate(
         &self,
         prompt_ids: &[u32],
@@ -6281,25 +6281,56 @@ impl NobleQwen3Engine {
         stop_ids: &[u32],
         use_cache: bool,
     ) -> Result<(Vec<u32>, SpecDecodeStats), String> {
+        let mut gen_ids = Vec::with_capacity(max_tokens);
+        let stats = self.suffix_speculative_generate_streaming(
+            prompt_ids,
+            max_tokens,
+            stop_ids,
+            use_cache,
+            false,
+            |tok| {
+                gen_ids.push(tok);
+                true
+            },
+        )?;
+        Ok((gen_ids, stats))
+    }
+
+    pub fn suffix_speculative_generate_streaming(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        use_cache: bool,
+        stream_mode: bool,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<SpecDecodeStats, String> {
         let t_pf = Instant::now();
         let (first_tok, hit_tokens) = self.prefill_and_sample_with_cache(prompt_ids, use_cache)?;
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
-        let mut gen_ids = Vec::with_capacity(max_tokens);
+        let mut gen_count = 0usize;
         if stop_ids.contains(&first_tok) {
-            return Ok((
-                gen_ids,
-                SpecDecodeStats {
-                    total_tokens: 0,
-                    target_verify_steps: 0,
-                    mean_accepted_per_step: 0.0,
-                    prefill_ms: (prefill_ms * 10.0).round() / 10.0,
-                    prefix_cache_hit_tokens: hit_tokens,
-                    decode_tok_s: 0.0,
-                },
-            ));
+            return Ok(SpecDecodeStats {
+                total_tokens: 0,
+                target_verify_steps: 0,
+                mean_accepted_per_step: 0.0,
+                prefill_ms: (prefill_ms * 10.0).round() / 10.0,
+                prefix_cache_hit_tokens: hit_tokens,
+                decode_tok_s: 0.0,
+            });
         }
-        gen_ids.push(first_tok);
+        gen_count += 1;
+        if !on_token(first_tok) {
+            return Ok(SpecDecodeStats {
+                total_tokens: gen_count,
+                target_verify_steps: 0,
+                mean_accepted_per_step: 0.0,
+                prefill_ms: (prefill_ms * 10.0).round() / 10.0,
+                prefix_cache_hit_tokens: hit_tokens,
+                decode_tok_s: 0.0,
+            });
+        }
         let mut history = Vec::with_capacity(prompt_ids.len() + max_tokens);
         history.extend_from_slice(prompt_ids);
         history.push(first_tok);
@@ -6310,10 +6341,8 @@ impl NobleQwen3Engine {
         let mut accepted_sum = 0usize;
 
         let t_dec = Instant::now();
-        while gen_ids.len() < max_tokens && pos < self.max_seq {
-            let rem = max_tokens - gen_ids.len();
-            // Cap suffix draft at K <= 6 (B <= 7) so verify always shares the exact FP32
-            // `arch 43` reduction path with B=1 (preserving 100% Lean-proven exact greedy parity).
+        while gen_count < max_tokens && pos < self.max_seq {
+            let rem = max_tokens - gen_count;
             let max_draft = 6
                 .min(rem.saturating_sub(1))
                 .min(self.max_seq.saturating_sub(pos + 1));
@@ -6325,10 +6354,11 @@ impl NobleQwen3Engine {
             };
 
             if drafts.is_empty() {
-                // Wave 16D: Hybrid Suffix-Spec + Persistent GPU Burst-N fallback!
-                // On Vulkan M2 Ultra (`burst_n = 8`), non-matching tokens still get zero-fence-overhead
-                // multi-token burst decode while immediately re-checking suffix patterns after each burst.
-                let burst_n = self.configured_burst_n().min(rem).min(self.max_seq - pos);
+                let burst_n = if stream_mode {
+                    1
+                } else {
+                    self.configured_burst_n().min(rem).min(self.max_seq - pos)
+                };
                 if burst_n > 1 {
                     let produced = self.decode_burst_n(cur_tok, pos, burst_n)?;
                     let mut stopped = false;
@@ -6337,11 +6367,15 @@ impl NobleQwen3Engine {
                             stopped = true;
                             break;
                         }
-                        gen_ids.push(nxt);
+                        gen_count += 1;
+                        if !on_token(nxt) {
+                            stopped = true;
+                            break;
+                        }
                         history.push(nxt);
                         cur_tok = nxt;
                         pos += 1;
-                        if gen_ids.len() >= max_tokens || pos >= self.max_seq {
+                        if gen_count >= max_tokens || pos >= self.max_seq {
                             stopped = true;
                             break;
                         }
@@ -6354,7 +6388,10 @@ impl NobleQwen3Engine {
                     if stop_ids.contains(&nxt) {
                         break;
                     }
-                    gen_ids.push(nxt);
+                    gen_count += 1;
+                    if !on_token(nxt) {
+                        break;
+                    }
                     history.push(nxt);
                     cur_tok = nxt;
                     pos += 1;
@@ -6383,10 +6420,14 @@ impl NobleQwen3Engine {
                     stopped = true;
                     break;
                 }
-                gen_ids.push(tok);
+                gen_count += 1;
+                if !on_token(tok) {
+                    stopped = true;
+                    break;
+                }
                 history.push(tok);
                 accepted_sum += 1;
-                if gen_ids.len() >= max_tokens {
+                if gen_count >= max_tokens {
                     stopped = true;
                     break;
                 }
@@ -6406,7 +6447,10 @@ impl NobleQwen3Engine {
                 if stop_ids.contains(&bonus) {
                     break;
                 }
-                gen_ids.push(bonus);
+                gen_count += 1;
+                if !on_token(bonus) {
+                    break;
+                }
                 history.push(bonus);
                 accepted_sum += 1;
                 cur_tok = bonus;
@@ -6415,20 +6459,17 @@ impl NobleQwen3Engine {
         }
 
         let dec_s = t_dec.elapsed().as_secs_f64();
-        let dec_toks = gen_ids.len().saturating_sub(1);
+        let dec_toks = gen_count.saturating_sub(1);
         let decode_tok_s = if dec_s > 0.0 && dec_toks > 0 { (dec_toks as f64) / dec_s } else { 0.0 };
         let mean_acc = if verify_steps > 0 { (accepted_sum as f64) / (verify_steps as f64) } else { 0.0 };
-        Ok((
-            gen_ids,
-            SpecDecodeStats {
-                total_tokens: dec_toks + 1,
-                target_verify_steps: verify_steps,
-                mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
-                prefill_ms: (prefill_ms * 10.0).round() / 10.0,
-                prefix_cache_hit_tokens: hit_tokens,
-                decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
-            },
-        ))
+        Ok(SpecDecodeStats {
+            total_tokens: dec_toks + 1,
+            target_verify_steps: verify_steps,
+            mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
+            prefill_ms: (prefill_ms * 10.0).round() / 10.0,
+            prefix_cache_hit_tokens: hit_tokens,
+            decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
+        })
     }
 
     /// Wave 1B: Live silicon Continuous-Batching benchmark across `B ∈ {1, 4, 8, 16}` with paged
@@ -8247,10 +8288,10 @@ impl NobleQwen3Engine {
         Ok(self.read_argmax_tokens4())
     }
 
-    /// Wave 12 Hybrid Speculative Decoding: zero-cost suffix-draft first, falling back to fast
-    /// `draft` model (`Qwen3-0.6B-4bit`, `~372 tok/s` FP32-KV) verified in ONE `batch_decode_step`
-    /// (`B = K + 1`) across BOTH dense (`Qwen3-4B`) and MoE (`Qwen3-Coder-30B-A3B`) targets!
-    /// Provably bit-identical to `batch_decode_step(B = 1)` greedy decoding.
+    /// Wave 12+27 Hybrid Speculative Decoding: zero-cost suffix-draft first, falling back to fast
+    /// `draft` model (`noble/qwen3-0.6b-4bit`) with fused single-submit KV-sync + K-token burst
+    /// verified in ONE `batch_decode_step` (`B = K + 1`) across BOTH dense and MoE targets!
+    /// Supports both non-streaming and live SSE streaming via `on_token`.
     pub fn speculative_generate(
         &self,
         draft: &NobleQwen3Engine,
@@ -8258,19 +8299,41 @@ impl NobleQwen3Engine {
         max_tokens: usize,
         stop_ids: &[u32],
     ) -> Result<(Vec<u32>, SpecDecodeStats), String> {
+        let mut gen_ids = Vec::with_capacity(max_tokens);
+        let stats = self.speculative_generate_streaming(
+            draft,
+            prompt_ids,
+            max_tokens,
+            stop_ids,
+            |tok| {
+                gen_ids.push(tok);
+                true
+            },
+        )?;
+        Ok((gen_ids, stats))
+    }
+
+    pub fn speculative_generate_streaming(
+        &self,
+        draft: &NobleQwen3Engine,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<SpecDecodeStats, String> {
         let t_pf = Instant::now();
         let (first_tok, hit_tokens) = self.prefill_and_sample_with_cache(prompt_ids, true)?;
         let _ = draft.prefill_and_sample_with_cache(prompt_ids, true)?;
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
-        let mut gen_ids = Vec::with_capacity(max_tokens);
+        let mut gen_count = 0usize;
         if stop_ids.contains(&first_tok) {
-            return Ok((
-                gen_ids,
-                SpecDecodeStats { total_tokens: 0, target_verify_steps: 0, mean_accepted_per_step: 0.0, prefill_ms, prefix_cache_hit_tokens: hit_tokens, decode_tok_s: 0.0 },
-            ));
+            return Ok(SpecDecodeStats { total_tokens: 0, target_verify_steps: 0, mean_accepted_per_step: 0.0, prefill_ms, prefix_cache_hit_tokens: hit_tokens, decode_tok_s: 0.0 });
         }
-        gen_ids.push(first_tok);
+        gen_count += 1;
+        if !on_token(first_tok) {
+            return Ok(SpecDecodeStats { total_tokens: gen_count, target_verify_steps: 0, mean_accepted_per_step: 0.0, prefill_ms, prefix_cache_hit_tokens: hit_tokens, decode_tok_s: 0.0 });
+        }
         let mut history = Vec::with_capacity(prompt_ids.len() + max_tokens);
         history.extend_from_slice(prompt_ids);
         history.push(first_tok);
@@ -8290,8 +8353,8 @@ impl NobleQwen3Engine {
         let use_suffix_first = std::env::var("NOBLE_SPEC_DISABLE_SUFFIX").as_deref() != Ok("1");
 
         let t_dec = Instant::now();
-        while gen_ids.len() < max_tokens && pos < self.max_seq && pos < draft.max_seq {
-            let rem = max_tokens - gen_ids.len();
+        while gen_count < max_tokens && pos < self.max_seq && pos < draft.max_seq {
+            let rem = max_tokens - gen_count;
             let max_draft = 7
                 .min(rem.saturating_sub(1))
                 .min(self.max_seq.saturating_sub(pos + 1))
@@ -8304,7 +8367,8 @@ impl NobleQwen3Engine {
                     self.decode_step(cur_tok, pos)?
                 };
                 if stop_ids.contains(&nxt) { break; }
-                gen_ids.push(nxt);
+                gen_count += 1;
+                if !on_token(nxt) { break; }
                 history.push(nxt);
                 cur_tok = nxt;
                 pos += 1;
@@ -8322,22 +8386,46 @@ impl NobleQwen3Engine {
                     (sfx, false)
                 } else {
                     let k = draft_k.min(max_draft);
-                    // Wave 17C: Sync missed draft KV slots in ONE submit, then draft ALL K tokens
-                    // in ONE GPU burst (`decode_burst_n`) — eliminating 4x-8x fence roundtrips!
-                    if draft_synced_len < pos {
+                    // Wave 27: Fused ONE-submit KV-sync + K-token draft burst (zero extra fence!).
+                    let ds = if draft_synced_len < pos {
                         draft.vk.begin_cmd()?;
-                        let mut sync_disp = 0u64;
+                        let mut total_disp = 0u64;
+                        let mut need_barrier = false;
                         for (idx, &tok) in history[draft_synced_len..pos].iter().enumerate() {
-                            if idx > 0 {
+                            if need_barrier {
                                 draft.vk.cmd_barrier();
                             }
-                            sync_disp += draft.record_token_pass(tok, (draft_synced_len + idx) as u32, false);
+                            total_disp += draft.record_token_pass(tok, (draft_synced_len + idx) as u32, false);
+                            need_barrier = true;
+                        }
+                        for step in 0..k {
+                            if need_barrier {
+                                draft.vk.cmd_barrier();
+                            }
+                            let tok_opt = if step == 0 { Some(cur_tok) } else { None };
+                            total_disp += draft.record_token_pass_ex(
+                                tok_opt,
+                                (pos + step) as u32,
+                                true,
+                                (step + 1) as u32,
+                            );
+                            need_barrier = true;
                         }
                         draft.vk.end_and_submit()?;
-                        draft.total_noble_dispatches.fetch_add(sync_disp, Ordering::Relaxed);
+                        draft.total_noble_dispatches.fetch_add(total_disp, Ordering::Relaxed);
+                        draft.total_tokens.fetch_add(k as u64, Ordering::Relaxed);
                         draft_synced_len = pos;
-                    }
-                    let ds = draft.decode_burst_n(cur_tok, pos, k)?;
+                        let mut raw = vec![0u8; (k + 1) * 4];
+                        draft.vk.read_buf_bytes(&draft.act_buf, draft.out_tok_offset, &mut raw);
+                        let mut out = Vec::with_capacity(k);
+                        for step in 0..k {
+                            let off = (step + 1) * 4;
+                            out.push(u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]));
+                        }
+                        out
+                    } else {
+                        draft.decode_burst_n(cur_tok, pos, k)?
+                    };
                     (ds, true)
                 };
 
@@ -8362,10 +8450,14 @@ impl NobleQwen3Engine {
                         stopped = true;
                         break;
                     }
-                    gen_ids.push(tok);
+                    gen_count += 1;
+                    if !on_token(tok) {
+                        stopped = true;
+                        break;
+                    }
                     history.push(tok);
                     accepted_sum += 1;
-                    if gen_ids.len() >= max_tokens {
+                    if gen_count >= max_tokens {
                         stopped = true;
                         break;
                     }
@@ -8388,7 +8480,10 @@ impl NobleQwen3Engine {
                     if stop_ids.contains(&bonus) {
                         break;
                     }
-                    gen_ids.push(bonus);
+                    gen_count += 1;
+                    if !on_token(bonus) {
+                        break;
+                    }
                     history.push(bonus);
                     accepted_sum += 1;
                     if used_draft_model {
@@ -8402,7 +8497,8 @@ impl NobleQwen3Engine {
                 if pos + 4 > self.max_seq || pos + 4 > draft.max_seq {
                     let nxt = self.decode_step(cur_tok, pos)?;
                     if stop_ids.contains(&nxt) { break; }
-                    gen_ids.push(nxt);
+                    gen_count += 1;
+                    if !on_token(nxt) { break; }
                     history.push(nxt);
                     cur_tok = nxt;
                     pos += 1;
@@ -8419,10 +8515,11 @@ impl NobleQwen3Engine {
                 for i in 0..3 {
                     let tok = t_pred[i];
                     if stop_ids.contains(&tok) { stopped = true; break; }
-                    gen_ids.push(tok);
+                    gen_count += 1;
+                    if !on_token(tok) { stopped = true; break; }
                     history.push(tok);
                     accepted_sum += 1;
-                    if gen_ids.len() >= max_tokens { stopped = true; break; }
+                    if gen_count >= max_tokens { stopped = true; break; }
                     if tok == drafts[i] {
                         matched += 1;
                     } else {
@@ -8435,7 +8532,8 @@ impl NobleQwen3Engine {
                 if matched == 3 {
                     let bonus = t_pred[3];
                     if stop_ids.contains(&bonus) { break; }
-                    gen_ids.push(bonus);
+                    gen_count += 1;
+                    if !on_token(bonus) { break; }
                     history.push(bonus);
                     accepted_sum += 1;
                     draft.kv_sync_step(d3, pos + 3)?;
@@ -8446,21 +8544,18 @@ impl NobleQwen3Engine {
         }
 
         let dec_s = t_dec.elapsed().as_secs_f64();
-        let dec_toks = gen_ids.len().saturating_sub(1);
+        let dec_toks = gen_count.saturating_sub(1);
         let decode_tok_s = if dec_s > 0.0 && dec_toks > 0 { (dec_toks as f64) / dec_s } else { 0.0 };
         let mean_acc = if verify_steps > 0 { (accepted_sum as f64) / (verify_steps as f64) } else { 0.0 };
 
-        Ok((
-            gen_ids,
-            SpecDecodeStats {
-                total_tokens: dec_toks + 1,
-                target_verify_steps: verify_steps,
-                mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
-                prefill_ms: (prefill_ms * 10.0).round() / 10.0,
-                prefix_cache_hit_tokens: hit_tokens,
-                decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
-            },
-        ))
+        Ok(SpecDecodeStats {
+            total_tokens: dec_toks + 1,
+            target_verify_steps: verify_steps,
+            mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
+            prefill_ms: (prefill_ms * 10.0).round() / 10.0,
+            prefix_cache_hit_tokens: hit_tokens,
+            decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
+        })
     }
 
     /// Phase 3: Live physical M2 Ultra GPU verification & bandwidth benchmark of

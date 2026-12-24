@@ -78,6 +78,7 @@ struct AppState {
     model_config: ModelConfig,
     model_weights_store: Option<NobleModelStoreStatus>,
     draft_config: Option<ModelConfig>,
+    draft_weights_store: Option<NobleModelStoreStatus>,
     stop_token_ids: Vec<u32>,
     attestation: NobleAdmissionAttestation,
     fn_catalog: Mutex<BTreeMap<String, NobleStoreFnNode>>,
@@ -155,24 +156,20 @@ fn run_batch_scheduler_loop(state: Arc<AppState>) {
         let disp_before = eng.total_noble_dispatches.load(Ordering::Relaxed);
 
         if req.use_spec
-            && !req.stream_mode
             && req.sampling.is_greedy()
             && let Some(ref draft_mtx) = state.draft_engine
         {
             let draft = draft_mtx.lock().expect("draft lock");
-            match eng.speculative_generate(
+            let tx = &req.tx;
+            match eng.speculative_generate_streaming(
                 &draft,
                 &req.prompt_ids,
                 req.max_tokens,
                 &state.stop_token_ids,
+                |tok| tx.send(BatchTokenEvent::Token(tok)).is_ok(),
             ) {
-                Ok((ids, stats)) => {
+                Ok(stats) => {
                     let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
-                    for tok in ids {
-                        if req.tx.send(BatchTokenEvent::Token(tok)).is_err() {
-                            break;
-                        }
-                    }
                     let _ = req.tx.send(BatchTokenEvent::Done {
                         batch_size: 1,
                         prefill_ms: stats.prefill_ms,
@@ -190,24 +187,21 @@ fn run_batch_scheduler_loop(state: Arc<AppState>) {
         }
 
         if req.use_spec
-            && !req.stream_mode
             && req.sampling.is_greedy()
             && state.suffix_spec_enabled
             && (eng.config.kv_quant_q4 || eng.config.mla_latent_absorb)
         {
-            match eng.suffix_speculative_generate(
+            let tx = &req.tx;
+            match eng.suffix_speculative_generate_streaming(
                 &req.prompt_ids,
                 req.max_tokens,
                 &state.stop_token_ids,
                 req.use_cache,
+                req.stream_mode,
+                |tok| tx.send(BatchTokenEvent::Token(tok)).is_ok(),
             ) {
-                Ok((ids, stats)) => {
+                Ok(stats) => {
                     let disp_used = eng.total_noble_dispatches.load(Ordering::Relaxed) - disp_before;
-                    for tok in ids {
-                        if req.tx.send(BatchTokenEvent::Token(tok)).is_err() {
-                            break;
-                        }
-                    }
                     let _ = req.tx.send(BatchTokenEvent::Done {
                         batch_size: 1,
                         prefill_ms: stats.prefill_ms,
@@ -480,6 +474,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 "model_config": state.model_config,
                 "model_weights_store": state.model_weights_store,
                 "draft_model_config": state.draft_config,
+                "draft_weights_store": state.draft_weights_store,
                 "vulkan_device": state.device_name,
                 "attestation": state.attestation,
                 "live_telemetry": {
@@ -1922,6 +1917,7 @@ fn main() -> Result<(), String> {
     let mut noble_store_dir = PathBuf::from("/var/lib/noble-store");
     let mut model_dir = PathBuf::from("/nix/store/7ycvwdnzvlar60l66sw8i9dms4czkcl9-mlx-review-assets/model");
     let mut noble_model_id: Option<String> = None;
+    let mut noble_draft_model_id: Option<String> = None;
     let mut draft_model_dir: Option<PathBuf> = None;
     let mut tokenizer_path: Option<PathBuf> = None;
     let mut bind = "127.0.0.1:13306".to_string();
@@ -1951,6 +1947,7 @@ fn main() -> Result<(), String> {
         match args[i].as_str() {
             "--noble-store-dir" => { i += 1; noble_store_dir = PathBuf::from(&args[i]); }
             "--noble-model" => { i += 1; noble_model_id = Some(args[i].clone()); }
+            "--noble-draft-model" => { i += 1; noble_draft_model_id = Some(args[i].clone()); }
             "--backend" => { i += 1; backend_kind = GpuBackendKind::parse(&args[i])?; }
             "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
             "--draft-model-dir" => { i += 1; draft_model_dir = Some(PathBuf::from(&args[i])); }
@@ -2116,13 +2113,38 @@ fn main() -> Result<(), String> {
     let model_config = engine.config.clone();
     let stop_token_ids = tokenizer.stop_token_ids(&model_config.eos_token_ids);
 
-    let (draft_engine_opt, draft_config) = if let Some(ref ddir) = draft_model_dir {
+    let (draft_engine_opt, draft_config, draft_weights_store) = if let Some(ref store_draft_id) = noble_draft_model_id {
+        eprintln!(
+            "[onix-noble-qwen3-serve] Resolving & hostile-store-verifying draft model `{store_draft_id}` from {} (parallel BLAKE3 shard verification)...",
+            artifact_source.display_path()
+        );
+        let verified_draft = resolve_verified_model_slot(artifact_source.path(), store_draft_id)?;
+        eprintln!(
+            "[onix-noble-qwen3-serve] DRAFT WEIGHTS VERIFIED FROM NOBLE STORE: slot={} shards={} bytes={} manifest_b3={} verify={:.1}ms",
+            verified_draft.status.slot_id,
+            verified_draft.status.shards_verified,
+            verified_draft.status.total_bytes_verified,
+            &verified_draft.status.manifest_blake3[..16],
+            verified_draft.status.verify_ms,
+        );
+        let d_eng = NobleQwen3Engine::load_from_verified_noble_model(
+            &verified_draft,
+            &admitted,
+            backend_kind,
+            max_seq,
+            false,
+            false,
+            None,
+        )?;
+        let d_cfg = d_eng.config.clone();
+        (Some(d_eng), Some(d_cfg), Some(verified_draft.status))
+    } else if let Some(ref ddir) = draft_model_dir {
         eprintln!("[onix-noble-qwen3-serve] Loading speculative draft model ({}) with FP32 KV...", ddir.display());
         let d_eng = NobleQwen3Engine::load(ddir, &admitted, backend_kind, max_seq, false, false, None)?;
         let d_cfg = d_eng.config.clone();
-        (Some(d_eng), Some(d_cfg))
+        (Some(d_eng), Some(d_cfg), None)
     } else {
-        (None, None)
+        (None, None, None)
     };
     if engine.config.is_nemotron_h || engine.config.is_rwkv7 {
         suffix_spec_enabled = false;
@@ -2393,6 +2415,7 @@ fn main() -> Result<(), String> {
         model_config,
         model_weights_store,
         draft_config,
+        draft_weights_store,
         stop_token_ids,
         attestation: admitted.attestation,
         fn_catalog: Mutex::new(admitted.fn_catalog),
