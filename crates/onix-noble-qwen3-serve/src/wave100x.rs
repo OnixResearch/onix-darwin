@@ -62,11 +62,20 @@ pub struct CachedLayerQ4Kv {
     pub vm: Vec<u8>,
 }
 
+/// Optional 1-layer EAGLE-3 FP32 KV + last target aux_cap snapshot for exact prefix-cache reuse.
+#[derive(Clone)]
+pub struct CachedEagle3Kv {
+    pub k_cache: Vec<u8>,
+    pub v_cache: Vec<u8>,
+    pub last_aux: Vec<u8>,
+}
+
 /// Complete multi-layer `Q4-KV` prefix snapshot for `prefix_len` tokens.
 #[derive(Clone)]
 pub struct RadixKvEntry {
     pub prefix_len: usize,
     pub layers: Vec<CachedLayerQ4Kv>,
+    pub eagle3_kv: Option<CachedEagle3Kv>,
 }
 
 /// Longest-prefix-match in-RAM + Noble Store Castore (`NOBLE-MANTLE-CN1` verified) `Q4-KV` cache.
@@ -163,7 +172,7 @@ impl RadixKvCache {
         let (Some(dir), Some(idx_path)) = (self.disk_dir.as_ref(), self.key_index_path(key)) else {
             return;
         };
-        if idx_path.exists() {
+        if idx_path.exists() && entry.eagle3_kv.is_none() {
             return;
         }
         let mut blob = Vec::new();
@@ -179,6 +188,15 @@ impl RadixKvCache {
             blob.extend_from_slice(&l.km);
             blob.extend_from_slice(&l.vq);
             blob.extend_from_slice(&l.vm);
+        }
+        if let Some(ref e3) = entry.eagle3_kv {
+            blob.extend_from_slice(b"E3KV");
+            blob.extend_from_slice(&(e3.k_cache.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&(e3.v_cache.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&(e3.last_aux.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&e3.k_cache);
+            blob.extend_from_slice(&e3.v_cache);
+            blob.extend_from_slice(&e3.last_aux);
         }
         let payload_b3 = *blake3::hash(&blob).as_bytes();
         let mut node = Vec::with_capacity(KV_CASTORE_NODE_LEN);
@@ -340,7 +358,25 @@ impl RadixKvCache {
             cur += vm_len;
             layers.push(CachedLayerQ4Kv { kq, km, vq, vm });
         }
-        Some(RadixKvEntry { prefix_len: plen, layers })
+        let mut eagle3_kv = None;
+        if cur + 16 <= blob.len() && &blob[cur..cur + 4] == b"E3KV" {
+            cur += 4;
+            let k_len = u32::from_le_bytes([blob[cur], blob[cur + 1], blob[cur + 2], blob[cur + 3]]) as usize;
+            let v_len = u32::from_le_bytes([blob[cur + 4], blob[cur + 5], blob[cur + 6], blob[cur + 7]]) as usize;
+            let a_len = u32::from_le_bytes([blob[cur + 8], blob[cur + 9], blob[cur + 10], blob[cur + 11]]) as usize;
+            cur += 12;
+            if let Some(need) = k_len.checked_add(v_len).and_then(|s| s.checked_add(a_len))
+                && cur + need <= blob.len()
+            {
+                let k_cache = blob[cur..cur + k_len].to_vec();
+                cur += k_len;
+                let v_cache = blob[cur..cur + v_len].to_vec();
+                cur += v_len;
+                let last_aux = blob[cur..cur + a_len].to_vec();
+                eagle3_kv = Some(CachedEagle3Kv { k_cache, v_cache, last_aux });
+            }
+        }
+        Some(RadixKvEntry { prefix_len: plen, layers, eagle3_kv })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -650,6 +686,7 @@ mod tests {
                 vq: vec![9, 10, 11, 12],
                 vm: vec![13, 14, 15, 16],
             }],
+            eagle3_kv: None,
         };
         {
             let mut cache = RadixKvCache::new(4, Some(tmp.clone()));

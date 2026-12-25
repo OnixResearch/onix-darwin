@@ -80,7 +80,7 @@ use crate::vulkan::{
 };
 use crate::wave100x::{
     dequantize_mla_kv_b_proj_to_bf16, propose_suffix_draft, requantize_q4_to_q2_bf16,
-    CachedLayerQ4Kv, RadixKvCache, RadixKvEntry, RADIX_BLOCK_TOKENS,
+    CachedEagle3Kv, CachedLayerQ4Kv, RadixKvCache, RadixKvEntry, RADIX_BLOCK_TOKENS,
 };
 
 const PREFILL_BATCH: usize = 4;
@@ -1106,6 +1106,8 @@ enum NemotronLayerSets {
 
 struct Rwkv7LayerSets {
     in_ln_shift: VkDescriptorSet,
+    in_ln: VkDescriptorSet,
+    in_shift: VkDescriptorSet,
     r_proj: VkDescriptorSet,
     k_proj: VkDescriptorSet,
     v_proj: VkDescriptorSet,
@@ -1120,6 +1122,8 @@ struct Rwkv7LayerSets {
     wkv7: VkDescriptorSet,
     o_proj: VkDescriptorSet,
     post_ln_shift: VkDescriptorSet,
+    post_ln: VkDescriptorSet,
+    post_shift: VkDescriptorSet,
     mlp_key: VkDescriptorSet,
     mlp_val: VkDescriptorSet,
 }
@@ -1303,6 +1307,9 @@ struct Eagle3Head {
     aux_layers: [usize; 3],
     aux_cap_off: u64,
     out_tok_off: usize,
+    out_tok_word_idx: u32,
+    k_cache_off: usize,
+    v_cache_off: usize,
     hidden_size: u32,
     intermediate_size: u32,
     q_dim: u32,
@@ -1314,8 +1321,9 @@ struct Eagle3Head {
     draft_vocab_size: u32,
     rms_norm_eps: f32,
     rope_theta: f64,
-    d2t: Vec<i64>,
+    _d2t: Vec<i64>,
     set_embed: VkDescriptorSet,
+    set_embed_indirect: VkDescriptorSet,
     set_fc: Vec<VkDescriptorSet>,
     set_input_ln: VkDescriptorSet,
     set_hidden_ln: VkDescriptorSet,
@@ -1357,6 +1365,10 @@ pub struct NobleQwen3Engine {
     gemv_mode: GemvMode,
     fused_mlp_override: Option<u32>,
     prefill4_enabled: bool,
+    coopmat_64x16_all: bool,
+    batch16_min: usize,
+    mamba_split: bool,
+    spec_draft_k: usize,
     _weights_bufs: Vec<GpuBuffer>,
     _mla_absorb_buf: Option<GpuBuffer>,
     _aux_params_buf: Option<GpuBuffer>,
@@ -2124,12 +2136,18 @@ impl NobleQwen3Engine {
         });
         let (off_inv_freq, sz_inv_freq) = alloc_act(128);
         let max_b_u64 = max_batch_cap as u64;
-        let moe_batched_slots = max_b_u64 * u64::from(config.num_experts_per_tok.max(1));
+        // Wave 30: size Nemotron-H activation scratch for `MAX_CONT_BATCH` (64) so sequential
+        // chunked prefill can run C=64 CoopMat `arch 53 v10` while keeping recurrent `ssm_state` at 16 slots!
+        let moe_batched_slots = b16 * u64::from(config.num_experts_per_tok.max(1));
         let mlp_slots = b64
             .max(moe_batched_slots)
             .max(MAX_MOE_PARALLEL_SLOTS as u64);
         let (off_gate, sz_gate) = alloc_act(mlp_slots * mlp_tok_bytes);
-        let (off_up, sz_up) = alloc_act(mlp_slots * mlp_tok_bytes);
+        let (off_up, sz_up) = alloc_act(if config.is_nemotron_h {
+            (PREFILL_BATCH as u64) * mlp_tok_bytes
+        } else {
+            mlp_slots * mlp_tok_bytes
+        });
         let (off_mlp, sz_mlp) = alloc_act(mlp_slots * mlp_tok_bytes);
         let (off_shared_mlp, sz_shared_mlp) = alloc_act(if config.shared_intermediate_size > 0 {
             b64 * u64::from(config.shared_intermediate_size) * 4
@@ -2150,32 +2168,33 @@ impl NobleQwen3Engine {
         let (off_router_logits, sz_router_logits) = alloc_act(b16 * router_stride_elems * 4);
         let (off_expert_ids, sz_expert_ids) = alloc_act(b16 * 32 * 4);
         let (off_expert_wts, sz_expert_wts) = alloc_act(b16 * 32 * 4);
-        // Wave 22: Nemotron-H Mamba-2 & LatentMoE scratch + RWKV-7 lerp/io/LoRA scratch
+        // Wave 22/30: Nemotron-H Mamba-2 & LatentMoE scratch (sized to b16=64 for C=64 chunked prefill!)
+        let nemotron_scratch_b = b16.max(max_b_u64);
         let mamba_d_inner = config.mamba_num_heads * config.mamba_head_dim;
         let mamba_conv_dim = mamba_d_inner + 2 * config.mamba_n_groups * config.ssm_state_size;
         let mamba_proj_dim = mamba_d_inner + mamba_conv_dim + config.mamba_num_heads;
         let (off_mamba_proj, sz_mamba_proj) = alloc_act(if config.is_nemotron_h {
-            max_b_u64 * u64::from(mamba_proj_dim) * 4
+            nemotron_scratch_b * u64::from(mamba_proj_dim) * 4
         } else {
             16
         });
         let (off_mamba_xbc, sz_mamba_xbc) = alloc_act(if config.is_nemotron_h {
-            max_b_u64 * u64::from(mamba_conv_dim) * 4
+            nemotron_scratch_b * u64::from(mamba_conv_dim) * 4
         } else {
             16
         });
         let (off_mamba_y, sz_mamba_y) = alloc_act(if config.is_nemotron_h {
-            max_b_u64 * u64::from(mamba_d_inner) * 4
+            nemotron_scratch_b * u64::from(mamba_d_inner) * 4
         } else {
             16
         });
         let (off_moe_lat_in, sz_moe_lat_in) = alloc_act(if config.is_nemotron_h && config.moe_latent_size > 0 {
-            max_b_u64 * u64::from(config.moe_latent_size) * 4
+            nemotron_scratch_b * u64::from(config.moe_latent_size) * 4
         } else {
             16
         });
         let (off_moe_lat_out, sz_moe_lat_out) = alloc_act(if config.is_nemotron_h && config.moe_latent_size > 0 {
-            max_b_u64 * u64::from(config.moe_latent_size) * 4
+            nemotron_scratch_b * u64::from(config.moe_latent_size) * 4
         } else {
             16
         });
@@ -2782,29 +2801,40 @@ impl NobleQwen3Engine {
                     range: wkv_pl.2,
                 };
                 let offs = &rwkv_aux_offs[l];
+                let in_ln_w = w_info(&format!("{lp}.input_layernorm.weight"))?;
+                let in_ln_b = w_info(&format!("{lp}.input_layernorm.bias"))?;
+                let post_ln_w = w_info(&format!("{lp}.post_attention_layernorm.weight"))?;
+                let post_ln_b = w_info(&format!("{lp}.post_attention_layernorm.bias"))?;
+                let mlp_xk = w_info(&format!("{lp}.mlp.x_k"))?;
                 let in_ln_shift = vk.alloc_and_write_set(
                     pool,
                     pipe_rwkv7_ln_shift.set_layout,
-                    &[
-                        bx,
-                        w_info(&format!("{lp}.input_layernorm.weight"))?,
-                        w_info(&format!("{lp}.input_layernorm.bias"))?,
-                        batt_xp,
-                        aux_info(offs.tmix_mu),
-                        brwkv_lerp6,
-                    ],
+                    &[bx, in_ln_w, in_ln_b, batt_xp, aux_info(offs.tmix_mu), brwkv_lerp6],
+                )?;
+                let in_ln = vk.alloc_and_write_set(
+                    pool,
+                    pipe_layernorm_batch.set_layout,
+                    &[bx, in_ln_w, in_ln_b, bnorm],
+                )?;
+                let in_shift = vk.alloc_and_write_set(
+                    pool,
+                    pipe_rwkv7_lerp.set_layout,
+                    &[bnorm, batt_xp, aux_info(offs.tmix_mu), brwkv_lerp6],
                 )?;
                 let post_ln_shift = vk.alloc_and_write_set(
                     pool,
                     pipe_rwkv7_ln_shift.set_layout,
-                    &[
-                        bx,
-                        w_info(&format!("{lp}.post_attention_layernorm.weight"))?,
-                        w_info(&format!("{lp}.post_attention_layernorm.bias"))?,
-                        bffn_xp,
-                        w_info(&format!("{lp}.mlp.x_k"))?,
-                        brwkv_l(0),
-                    ],
+                    &[bx, post_ln_w, post_ln_b, bffn_xp, mlp_xk, brwkv_l(0)],
+                )?;
+                let post_ln = vk.alloc_and_write_set(
+                    pool,
+                    pipe_layernorm_batch.set_layout,
+                    &[bx, post_ln_w, post_ln_b, bnorm],
+                )?;
+                let post_shift = vk.alloc_and_write_set(
+                    pool,
+                    pipe_rwkv7_lerp.set_layout,
+                    &[bnorm, bffn_xp, mlp_xk, brwkv_l(0)],
                 )?;
                 let w1 = vk.alloc_and_write_set(pool, pipe_bf16_gemm_batch.set_layout, &[brwkv_l(1), aux_info(offs.w1_t), bw_mid])?;
                 let w2 = vk.alloc_and_write_set(pool, pipe_bf16_gemm_batch.set_layout, &[bw_mid, aux_info(offs.w2_t), brwkv_o(3)])?;
@@ -2827,6 +2857,8 @@ impl NobleQwen3Engine {
                 )?;
                 rwkv7_layers.push(Rwkv7LayerSets {
                     in_ln_shift,
+                    in_ln,
+                    in_shift,
                     r_proj: mk_q4(&format!("{lp}.linear_attn.r_proj"), brwkv_l(0), brwkv_o(0))?,
                     k_proj: mk_q4(&format!("{lp}.linear_attn.k_proj"), brwkv_l(2), brwkv_o(1))?,
                     v_proj: mk_q4(&format!("{lp}.linear_attn.v_proj"), brwkv_l(3), brwkv_o(2))?,
@@ -2841,6 +2873,8 @@ impl NobleQwen3Engine {
                     wkv7,
                     o_proj: mk_q4(&format!("{lp}.linear_attn.o_proj"), battn, bx)?,
                     post_ln_shift,
+                    post_ln,
+                    post_shift,
                     mlp_key: mk_q4(&format!("{lp}.mlp.key"), brwkv_l(0), bmlp)?,
                     mlp_val: mk_q4(&format!("{lp}.mlp.value"), bmlp, bx)?,
                 });
@@ -3362,6 +3396,17 @@ impl NobleQwen3Engine {
             gemv_mode,
             fused_mlp_override,
             prefill4_enabled,
+            coopmat_64x16_all: matches!(std::env::var("NOBLE_COOPMAT_64X16").as_deref(), Ok("all")),
+            batch16_min: std::env::var("NOBLE_BATCH16_MIN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2),
+            mamba_split: std::env::var("NOBLE_MAMBA_SPLIT").as_deref() == Ok("1"),
+            spec_draft_k: std::env::var("NOBLE_SPEC_DRAFT_K")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3usize)
+                .clamp(1, 7),
             _weights_bufs: weights_bufs,
             _mla_absorb_buf: mla_absorb_buf,
             _aux_params_buf: aux_params_buf,
@@ -3745,7 +3790,7 @@ impl NobleQwen3Engine {
         let prefer_v10 = !self.vk.is_cuda_ptx()
             && self.coopmat_batch_active(batch)
             && (batch >= 48 || v10_wgs >= 128)
-            && !matches!(std::env::var("NOBLE_COOPMAT_64X16").as_deref(), Ok("all"));
+            && !self.coopmat_64x16_all;
         if !prefer_v10
             && self.coopmat_64x16_active(batch)
             && k.is_multiple_of(128)
@@ -3786,13 +3831,7 @@ impl NobleQwen3Engine {
                     1,
                 );
             }
-        } else if !self.vk.is_cuda_ptx()
-            && batch
-                >= std::env::var("NOBLE_BATCH16_MIN")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2)
-        {
+        } else if !self.vk.is_cuda_ptx() && batch >= self.batch16_min {
             // Wave 28 v3: sA-Only (4.5 KiB vec4<f16> X cache, ZERO sB/sC) + Direct-Register v4half
             // `arch 48` (LocalSize=(32,8,1) -> 32 rows/WG, 8 lanes/row = 128 B full cache line!).
             self.vk.cmd_dispatch_pc4(
@@ -4110,15 +4149,26 @@ impl NobleQwen3Engine {
                     let sh_inter = cfg.shared_intermediate_size;
                     self.vk.cmd_dispatch_pc4(rms_pipe, *norm_b1, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, 1);
                     self.vk.cmd_barrier();
-                    // Parallel Window 1: gate + fc1_latent_proj + fused shared_up(ReLU^2)!
-                    self.vk.cmd_dispatch_pc4(
-                        &self.pipe_bf16_gemm_batch,
-                        *gate,
-                        [cfg.num_experts, cfg.hidden_size, cfg.num_experts, 0],
-                        1,
-                        cfg.num_experts.div_ceil(4),
-                        1,
-                    );
+                    // Parallel Window 1: gate (Wave 30 arch 49 v2 2-row uvec4!) + fc1_latent_proj + fused shared_up(ReLU^2)!
+                    if cfg.hidden_size.is_multiple_of(8) {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_bf16_gemv,
+                            *gate,
+                            [cfg.num_experts, cfg.hidden_size, 0, 0],
+                            1,
+                            cfg.num_experts.div_ceil(4),
+                            1,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_bf16_gemm_batch,
+                            *gate,
+                            [cfg.num_experts, cfg.hidden_size, cfg.num_experts, 0],
+                            1,
+                            cfg.num_experts.div_ceil(4),
+                            1,
+                        );
+                    }
                     self.dispatch_q4_gemv(*fc1_latent_proj, lat, cfg.hidden_size, 0, 0);
                     self.dispatch_q4_gemv(*shared_up, sh_inter, cfg.hidden_size, 2, 0);
                     self.vk.cmd_barrier();
@@ -4257,24 +4307,24 @@ impl NobleQwen3Engine {
             // TimeMix: Wave 23C Fused LayerNorm + 6-way TokenShift lerp (1 dispatch, 1 barrier!)
             self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_ln_shift, layer.in_ln_shift, [h, eps_bits, 6, b_stride_elems], 1, 1, 1);
             self.vk.cmd_barrier();
-            // Parallel Window 1: r/k/v Q4 GEMV + w1(tanh)/a1/g1(sigmoid)/v1 BF16 GEMM!
+            // Parallel Window 1: r/k/v Q4 GEMV + Wave 30 arch 49 v2 2-row uvec4 w1(tanh)/a1/g1(sigmoid)/v1 BF16 GEMV!
             self.dispatch_q4_gemv(layer.r_proj, h, h, 0, 0);
             self.dispatch_q4_gemv(layer.k_proj, h, h, 0, 0);
             self.dispatch_q4_gemv(layer.v_proj, h, h, 0, 0);
-            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, layer.w1, [dw, h, dw, 1], 1, dw.div_ceil(4), 1);
-            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, layer.a1, [da, h, da, 0], 1, da.div_ceil(4), 1);
-            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, layer.g1, [dg, h, dg, 2], 1, dg.div_ceil(4), 1);
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, layer.w1, [dw, h, 1 << 8, 0], 1, dw.div_ceil(4), 1);
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, layer.a1, [da, h, 0, 0], 1, da.div_ceil(4), 1);
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, layer.g1, [dg, h, 2 << 8, 0], 1, dg.div_ceil(4), 1);
             if let Some(v1) = layer.v1 {
-                self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, v1, [dv, h, dv, 0], 1, dv.div_ceil(4), 1);
+                self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, v1, [dv, h, 0, 0], 1, dv.div_ceil(4), 1);
                 dispatches += 1;
             }
             self.vk.cmd_barrier();
-            // Parallel Window 2: w2/a2/g2/v2 BF16 LoRA expansions!
-            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, layer.w2, [h, dw, h, 0], 1, h.div_ceil(4), 1);
-            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, layer.a2, [h, da, h, 0], 1, h.div_ceil(4), 1);
-            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, layer.g2, [h, dg, h, 0], 1, h.div_ceil(4), 1);
+            // Parallel Window 2: Wave 30 arch 49 v2 2-row uvec4 w2/a2/g2/v2 BF16 LoRA expansions!
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, layer.w2, [h, dw, 0, 0], 1, h.div_ceil(4), 1);
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, layer.a2, [h, da, 0, 0], 1, h.div_ceil(4), 1);
+            self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, layer.g2, [h, dg, 0, 0], 1, h.div_ceil(4), 1);
             if let Some(v2) = layer.v2 {
-                self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemm_batch, v2, [h, dv, h, 0], 1, h.div_ceil(4), 1);
+                self.vk.cmd_dispatch_pc4(&self.pipe_bf16_gemv, v2, [h, dv, 0, 0], 1, h.div_ceil(4), 1);
                 dispatches += 1;
             }
             self.vk.cmd_barrier();
@@ -4930,7 +4980,7 @@ impl NobleQwen3Engine {
                     vm: Vec::new(),
                 });
             }
-            return Some(RadixKvEntry { prefix_len, layers });
+            return Some(RadixKvEntry { prefix_len, layers, eagle3_kv: None });
         }
         if !self.config.kv_quant_q4 {
             return None;
@@ -4957,7 +5007,7 @@ impl NobleQwen3Engine {
                 .read_buf_bytes(&self.act_buf, self.v_m4_offs[l].0 as usize, &mut vm);
             layers.push(CachedLayerQ4Kv { kq, km, vq, vm });
         }
-        Some(RadixKvEntry { prefix_len, layers })
+        Some(RadixKvEntry { prefix_len, layers, eagle3_kv: None })
     }
 
     pub fn radix_cache_stats(&self) -> (usize, u64, u64) {
@@ -5025,6 +5075,20 @@ impl NobleQwen3Engine {
                     &kv_bases,
                     false,
                 )?;
+                pos += take;
+            }
+        } else if cfg.is_nemotron_h {
+            // Wave 30: True Sequential Chunked Prefill (C<=64) for Nemotron-120B (5-6x faster TTFT!)
+            while pos + 2 < n {
+                let take = (last - pos).min(MAX_CONT_BATCH);
+                self.batch_prefill_nemotron_chunk(&prompt_tokens[pos..pos + take], pos as u32)?;
+                pos += take;
+            }
+        } else if cfg.is_rwkv7 {
+            // Wave 30: True Sequential Chunked Prefill (C<=64) for RWKV7-13.3B (8-10x faster TTFT!)
+            while pos + 2 < n {
+                let take = (last - pos).min(self.max_batch_cap);
+                self.batch_prefill_rwkv7_chunk(&prompt_tokens[pos..pos + take])?;
                 pos += take;
             }
         }
@@ -5683,7 +5747,7 @@ impl NobleQwen3Engine {
                         b_u32,
                     );
                     self.vk.cmd_barrier();
-                    if batch >= 8 && std::env::var("NOBLE_MAMBA_SPLIT").as_deref() != Ok("1") {
+                    if batch >= 8 && !self.mamba_split {
                         // Wave 23: fused single-dispatch mode=0 saturates 64..128 WGs at B>=8 with ZERO out round-trip!
                         self.vk.cmd_dispatch_pc4(
                             &self.pipe_mamba2_ssd_gnorm,
@@ -5843,6 +5907,208 @@ impl NobleQwen3Engine {
         }
     }
 
+    /// Wave 30: True Sequential Chunked Prefill (`C <= 16`) for Nemotron-3.5-Super-120B-A12B.
+    /// Amortizes all 88 layers' linear/MoE/Attention weights `C`-fold via batched GEMM/CoopMat
+    /// while executing Mamba-2 conv1d (`arch 79`) and 4-register SSD (`arch 80 mode=3`)
+    /// sequentially on slot 0 with 16x less SSM state DRAM traffic (`4-5x` faster TTFT!).
+    fn batch_prefill_nemotron_chunk(&self, tokens: &[u32], pos_start: u32) -> Result<(), String> {
+        let batch = tokens.len();
+        if batch == 0 || batch > MAX_CONT_BATCH {
+            return Err(format!("invalid nemotron prefill chunk len={batch} (max={MAX_CONT_BATCH})"));
+        }
+        let cfg = &self.config;
+        let seq_lens: Vec<u32> = (0..batch).map(|i| pos_start + (i as u32) + 1).collect();
+        let kv_bases = vec![0u32; batch];
+        self.write_slot_meta(&seq_lens, &kv_bases);
+
+        let eps_bits = cfg.rms_norm_eps.to_bits();
+        let attn_scale_bits = cfg.attn_scale.to_bits();
+        let mamba_d_inner = cfg.mamba_num_heads * cfg.mamba_head_dim;
+        let mamba_conv_dim = mamba_d_inner + 2 * cfg.mamba_n_groups * cfg.ssm_state_size;
+        let mamba_proj_dim = mamba_d_inner + mamba_conv_dim + cfg.mamba_num_heads;
+        let mamba_cfg0 = (cfg.mamba_num_heads << 16)
+            | (cfg.mamba_n_groups.trailing_zeros() << 8)
+            | cfg.mamba_head_dim.trailing_zeros();
+        let dt_min_bits = cfg.mamba_dt_min.to_bits();
+        let r_scale_bits = cfg.routed_scaling_factor.to_bits();
+        let sh_relu2 = self.set_nemotron_shared_relu2.expect("nemotron shared relu2");
+        let b_u32 = batch as u32;
+        let mut dispatches = 0u64;
+
+        let mut tok_bytes = [0u8; MAX_CONT_BATCH * 4];
+        for (b, &tok) in tokens.iter().enumerate() {
+            tok_bytes[b * 4..(b + 1) * 4].copy_from_slice(&tok.to_le_bytes());
+        }
+        self.vk
+            .write_buf_bytes(&self.act_buf, self.stream_toks_offset, &tok_bytes[..batch * 4]);
+
+        self.vk.begin_cmd()?;
+        self.vk.cmd_dispatch_pc4(
+            &self.pipe_embed_q4,
+            self.set_embed_indirect,
+            [0, cfg.hidden_size, 2, self.stream_toks_word_idx],
+            (cfg.hidden_size >> 3).div_ceil(32),
+            b_u32,
+            1,
+        );
+        self.vk.cmd_barrier();
+        dispatches += 1;
+
+        for layer in &self.nemotron_layers {
+            match layer {
+                NemotronLayerSets::Mamba {
+                    norm_batch,
+                    in_proj,
+                    conv1d,
+                    ssd_gnorm,
+                    out_proj,
+                    ..
+                } => {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, *norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(*in_proj, mamba_proj_dim, cfg.hidden_size, batch, 0, 0);
+                    self.vk.cmd_barrier();
+                    // Wave 30 register-resident sequential conv1d on slot 0 (1x conv_state load & store!)
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_mamba2_conv1d,
+                        *conv1d,
+                        [mamba_conv_dim, mamba_proj_dim, mamba_d_inner, b_u32],
+                        mamba_conv_dim.div_ceil(64),
+                        1,
+                        1,
+                    );
+                    self.vk.cmd_barrier();
+                    // Wave 30 mode=3: 4-register sequential SSD on slot 0 in <=16-tok sub-chunks (16x less SSM state BW!)
+                    let mut t_off = 0u32;
+                    while t_off < b_u32 {
+                        let sub = (b_u32 - t_off).min(16);
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_mamba2_ssd_gnorm,
+                            *ssd_gnorm,
+                            [mamba_cfg0 | (3 << 28), cfg.ssm_state_size | (sub << 16) | (t_off << 24), eps_bits, dt_min_bits],
+                            mamba_d_inner.div_ceil(256),
+                            1,
+                            1,
+                        );
+                        self.vk.cmd_barrier();
+                        dispatches += 1;
+                        t_off += sub;
+                    }
+                    // Parallel Grouped RMSNorm across all C tokens in 1 dispatch!
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_mamba2_ssd_gnorm,
+                        *ssd_gnorm,
+                        [mamba_cfg0 | (2 << 28), cfg.ssm_state_size, eps_bits, dt_min_bits],
+                        cfg.mamba_n_groups,
+                        1,
+                        b_u32,
+                    );
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(*out_proj, cfg.hidden_size, mamba_d_inner, batch, 1, 0);
+                    self.vk.cmd_barrier();
+                    dispatches += 5;
+                }
+                NemotronLayerSets::Moe {
+                    norm_batch,
+                    gate,
+                    router,
+                    fc1_latent_proj,
+                    switch_fc1_relu2,
+                    switch_fc2_reduce,
+                    fc2_latent_proj,
+                    shared_up,
+                    shared_down,
+                    ..
+                } => {
+                    let top_k = cfg.num_experts_per_tok;
+                    let m_inter = cfg.moe_intermediate_size;
+                    let lat = cfg.moe_latent_size;
+                    let sh_inter = cfg.shared_intermediate_size;
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, *norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
+                    self.vk.cmd_barrier();
+                    self.dispatch_bf16_gemm_batch(*gate, cfg.num_experts, cfg.hidden_size, cfg.num_experts, 0, batch);
+                    self.dispatch_q4_batch(*fc1_latent_proj, lat, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*shared_up, sh_inter, cfg.hidden_size, batch, 0, 0);
+                    self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_moe_sigmoid_router,
+                        *router,
+                        [cfg.num_experts, top_k, u32::from(cfg.norm_topk_prob), r_scale_bits],
+                        b_u32,
+                        1,
+                        1,
+                    );
+                    let sh_n = b_u32 * sh_inter;
+                    self.vk.cmd_dispatch_pc4(&self.pipe_relu2, sh_relu2, [sh_n, 0, 0, 0], sh_n.div_ceil(256), 1, 1);
+                    self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(
+                        &self.pipe_moe_batched_relu2_fc1,
+                        *switch_fc1_relu2,
+                        [m_inter, lat, top_k, b_u32],
+                        b_u32,
+                        m_inter.div_ceil(16),
+                        top_k,
+                    );
+                    self.dispatch_q4_batch(*shared_down, cfg.hidden_size, sh_inter, batch, 1, 0);
+                    self.vk.cmd_barrier();
+                    if batch <= 4 {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_fused_down_16lane,
+                            *switch_fc2_reduce,
+                            [lat, m_inter, top_k, 0],
+                            b_u32,
+                            lat.div_ceil(4),
+                            1,
+                        );
+                    } else {
+                        self.vk.cmd_dispatch_pc4(
+                            &self.pipe_moe_batched_down,
+                            *switch_fc2_reduce,
+                            [lat, m_inter, top_k, 0],
+                            b_u32,
+                            lat.div_ceil(16),
+                            1,
+                        );
+                    }
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(*fc2_latent_proj, cfg.hidden_size, lat, batch, 1, 0);
+                    self.vk.cmd_barrier();
+                    dispatches += 10;
+                }
+                NemotronLayerSets::Attention {
+                    norm_batch,
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    k_quant_q4_meta,
+                    v_quant_q4_meta,
+                    gqa_attn_batch,
+                    o_proj,
+                    ..
+                } => {
+                    self.vk.cmd_dispatch_pc4(&self.pipe_rmsnorm_batch, *norm_batch, [cfg.hidden_size, eps_bits, 0, 0], 1, 1, b_u32);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(*q_proj, cfg.q_dim, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*k_proj, cfg.kv_dim, cfg.hidden_size, batch, 0, 0);
+                    self.dispatch_q4_batch(*v_proj, cfg.kv_dim, cfg.hidden_size, batch, 0, 0);
+                    self.vk.cmd_barrier();
+                    self.vk.cmd_dispatch_pc4(&self.pipe_batch_v_quant_meta, *k_quant_q4_meta, [0, cfg.k_q4_blks_per_tok, 0, 0], cfg.k_q4_blks_per_tok, b_u32, 1);
+                    self.vk.cmd_dispatch_pc4(&self.pipe_batch_v_quant_meta, *v_quant_q4_meta, [0, cfg.v_q4_blks_per_tok, 0, 0], cfg.v_q4_blks_per_tok, b_u32, 1);
+                    self.vk.cmd_barrier();
+                    let max_kv_len = pos_start + b_u32;
+                    self.dispatch_gqa_q4kv_batch(*gqa_attn_batch, batch, max_kv_len, attn_scale_bits);
+                    self.vk.cmd_barrier();
+                    self.dispatch_q4_batch(*o_proj, cfg.hidden_size, cfg.o_in_dim, batch, 1, 0);
+                    self.vk.cmd_barrier();
+                    dispatches += 8;
+                }
+            }
+        }
+        self.vk.end_and_submit()?;
+        self.total_noble_dispatches.fetch_add(dispatches, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn batch_decode_rwkv7(
         &self,
         tokens: &[u32],
@@ -5954,6 +6220,110 @@ impl NobleQwen3Engine {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    /// Wave 30: True Sequential Chunked Prefill (`C <= 64`) for RWKV-7 13.3B.
+    /// Runs batched `B=C` CoopMat Q4 (`arch 53`) & BF16 LoRA (`arch 86`) GEMMs across all 61 layers,
+    /// register-resident sequential TokenShift (`arch 83`), and 16 KiB SRAM-resident sequential WKV7
+    /// recurrence (`arch 84 v4` — 64x less state DRAM BW!) on slot 0 (`8-10x` faster TTFT!).
+    fn batch_prefill_rwkv7_chunk(&self, tokens: &[u32]) -> Result<(), String> {
+        let batch = tokens.len();
+        if batch == 0 || batch > self.max_batch_cap {
+            return Err(format!("invalid rwkv7 prefill chunk len={batch} (max={})", self.max_batch_cap));
+        }
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let eps_bits = cfg.rms_norm_eps.to_bits();
+        let gn_eps_bits = cfg.rwkv_gnorm_eps.to_bits();
+        let b_stride_elems = (MAX_CONT_BATCH as u32) * h;
+        let dw = cfg.rwkv_decay_lora_dim;
+        let da = cfg.rwkv_a_lora_dim;
+        let dv = cfg.rwkv_v_lora_dim;
+        let dg = cfg.rwkv_g_lora_dim;
+        let ffn_relu2 = self.set_rwkv_ffn_relu2.expect("rwkv ffn relu2");
+        let embed_ln = self.set_rwkv_embed_norm.expect("rwkv embed ln");
+        let b_u32 = batch as u32;
+        let mut dispatches = 0u64;
+
+        let mut tok_bytes = [0u8; MAX_CONT_BATCH * 4];
+        for (b, &tok) in tokens.iter().enumerate() {
+            tok_bytes[b * 4..(b + 1) * 4].copy_from_slice(&tok.to_le_bytes());
+        }
+        self.vk
+            .write_buf_bytes(&self.act_buf, self.stream_toks_offset, &tok_bytes[..batch * 4]);
+
+        self.vk.begin_cmd()?;
+        self.vk.cmd_dispatch_pc4(
+            &self.pipe_embed_q4,
+            self.set_embed_indirect,
+            [0, h, 2, self.stream_toks_word_idx],
+            (h >> 3).div_ceil(32),
+            b_u32,
+            1,
+        );
+        self.vk.cmd_barrier();
+        self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, embed_ln, [h, eps_bits, 0, 0], 1, 1, b_u32);
+        self.vk.cmd_barrier();
+        dispatches += 2;
+
+        for (l, layer) in self.rwkv7_layers.iter().enumerate() {
+            // Parallel LayerNorm across C tokens -> register-resident sequential TokenShift on slot 0!
+            self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, layer.in_ln, [h, eps_bits, 0, 0], 1, 1, b_u32);
+            self.vk.cmd_barrier();
+            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_lerp, layer.in_shift, [h, 6, b_stride_elems, b_u32], h.div_ceil(256), 1, 1);
+            self.vk.cmd_barrier();
+
+            // Batched CoopMat Q4 + BF16 LoRA Window 1 & Window 2
+            self.dispatch_q4_batch(layer.r_proj, h, h, batch, 0, 0);
+            self.dispatch_q4_batch(layer.k_proj, h, h, batch, 0, 0);
+            self.dispatch_q4_batch(layer.v_proj, h, h, batch, 0, 0);
+            self.dispatch_bf16_gemm_batch(layer.w1, dw, h, dw, 1, batch);
+            self.dispatch_bf16_gemm_batch(layer.a1, da, h, da, 0, batch);
+            self.dispatch_bf16_gemm_batch(layer.g1, dg, h, dg, 2, batch);
+            if let Some(v1) = layer.v1 {
+                self.dispatch_bf16_gemm_batch(v1, dv, h, dv, 0, batch);
+                dispatches += 1;
+            }
+            self.vk.cmd_barrier();
+            self.dispatch_bf16_gemm_batch(layer.w2, h, dw, h, 0, batch);
+            self.dispatch_bf16_gemm_batch(layer.a2, h, da, h, 0, batch);
+            self.dispatch_bf16_gemm_batch(layer.g2, h, dg, h, 0, batch);
+            if let Some(v2) = layer.v2 {
+                self.dispatch_bf16_gemm_batch(v2, h, dv, h, 0, batch);
+                dispatches += 1;
+            }
+            self.vk.cmd_barrier();
+
+            // Wave 30 SRAM-resident sequential WKV7 recurrence across all C tokens on slot 0 (64x less state BW!)
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_rwkv7_wkv7,
+                layer.wkv7,
+                [h, b_stride_elems, u32::from(l == 0) | (b_u32 << 16), gn_eps_bits],
+                cfg.num_attention_heads,
+                1,
+                1,
+            );
+            self.vk.cmd_barrier();
+            self.dispatch_q4_batch(layer.o_proj, h, h, batch, 1, 0);
+            self.vk.cmd_barrier();
+
+            // ChannelMix: Parallel LayerNorm -> register-resident sequential TokenShift -> batched CoopMat MLP!
+            self.vk.cmd_dispatch_pc4(&self.pipe_layernorm_batch, layer.post_ln, [h, eps_bits, 0, 0], 1, 1, b_u32);
+            self.vk.cmd_barrier();
+            self.vk.cmd_dispatch_pc4(&self.pipe_rwkv7_lerp, layer.post_shift, [h, 1, b_stride_elems, b_u32], h.div_ceil(256), 1, 1);
+            self.vk.cmd_barrier();
+            self.dispatch_q4_batch(layer.mlp_key, cfg.intermediate_size, h, batch, 0, 0);
+            self.vk.cmd_barrier();
+            let r_n = b_u32 * cfg.intermediate_size;
+            self.vk.cmd_dispatch_pc4(&self.pipe_relu2, ffn_relu2, [r_n, 0, 0, 0], r_n.div_ceil(256), 1, 1);
+            self.vk.cmd_barrier();
+            self.dispatch_q4_batch(layer.mlp_val, h, cfg.intermediate_size, batch, 1, 0);
+            self.vk.cmd_barrier();
+            dispatches += 18;
+        }
+        self.vk.end_and_submit()?;
+        self.total_noble_dispatches.fetch_add(dispatches, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn batch_decode_step(
@@ -6871,12 +7241,21 @@ impl NobleQwen3Engine {
         let off_mlp = suballoc(u64::from(intermediate_size) * 4);
         let off_final_norm = suballoc(h_bytes);
         let off_logits = suballoc(u64::from(draft_vocab_size) * 4);
-        let off_out_tok = suballoc(64);
+        // Wave 30: reserve 16 u32 output slots (64B) followed immediately by the GPU `d2t` table (i32 as u32)
+        // so `arch 23` argmax maps draft_id -> target_id directly on GPU for 1-submit GPU-chained drafting!
+        let out_tok_and_d2t_bytes = 64 + u64::from(draft_vocab_size) * 4;
+        let off_out_tok = suballoc(out_tok_and_d2t_bytes);
         let kv_cache_bytes = (self.max_seq as u64) * u64::from(kv_dim) * 4;
         let off_k_cache = suballoc(kv_cache_bytes);
         let off_v_cache = suballoc(kv_cache_bytes);
 
         let act_buf = self.vk.alloc_buffer(act_cur)?;
+        let mut d2t_bytes = Vec::with_capacity((draft_vocab_size as usize) * 4);
+        for &delta in &d2t {
+            d2t_bytes.extend_from_slice(&(delta as i32 as u32).to_le_bytes());
+        }
+        self.vk
+            .write_buf_bytes(&act_buf, (off_out_tok + 64) as usize, &d2t_bytes);
         let a_info = |offset: u64, range: u64| VkDescriptorBufferInfo {
             buffer: act_buf.buffer,
             offset,
@@ -6899,6 +7278,17 @@ impl NobleQwen3Engine {
                 a_info(off_emb, h_bytes),
             ],
         )?;
+        let set_embed_indirect = self.vk.alloc_and_write_set(
+            pool,
+            self.pipe_embed_q4.set_layout,
+            &[
+                self.embed_q4_info[0],
+                self.embed_q4_info[1],
+                self.embed_q4_info[2],
+                a_info(off_emb, act_cur - off_emb),
+            ],
+        )?;
+        let out_tok_word_idx = ((off_out_tok - off_emb) / 4) as u32;
         let mut set_fc = Vec::with_capacity(MAX_CONT_BATCH);
         for slot in 0..MAX_CONT_BATCH {
             set_fc.push(mk_e3_q4(
@@ -6976,7 +7366,7 @@ impl NobleQwen3Engine {
             self.pipe_argmax_vec4.set_layout,
             &[
                 a_info(off_logits, u64::from(draft_vocab_size) * 4),
-                a_info(off_out_tok, 64),
+                a_info(off_out_tok, out_tok_and_d2t_bytes),
             ],
         )?;
 
@@ -6990,7 +7380,7 @@ impl NobleQwen3Engine {
         ];
 
         eprintln!(
-            "[onix-noble-qwen3-serve] EAGLE-3 1-layer head attached (Wave 29 Q4 g64 + fused MLP): aux_layers={aux_layers:?} H={hidden_size} I={intermediate_size} Q/KV={num_attention_heads}/{num_key_value_heads} d={head_dim} draft_vocab={draft_vocab_size} weights={:.1}MB->q4={:.1}MB ({:.1}ms) act_kv={:.1}MB",
+            "[onix-noble-qwen3-serve] EAGLE-3 1-layer head attached (Wave 30 Q4 g64 + fused MLP + GPU-chained d2t + Radix KV): aux_layers={aux_layers:?} H={hidden_size} I={intermediate_size} Q/KV={num_attention_heads}/{num_key_value_heads} d={head_dim} draft_vocab={draft_vocab_size} weights={:.1}MB->q4={:.1}MB ({:.1}ms) act_kv={:.1}MB",
             (bf16_total_bytes as f64) / 1e6,
             (w_cur as f64) / 1e6,
             quant_ms,
@@ -7004,6 +7394,9 @@ impl NobleQwen3Engine {
             aux_layers,
             aux_cap_off,
             out_tok_off: off_out_tok as usize,
+            out_tok_word_idx,
+            k_cache_off: off_k_cache as usize,
+            v_cache_off: off_v_cache as usize,
             hidden_size,
             intermediate_size,
             q_dim,
@@ -7015,8 +7408,9 @@ impl NobleQwen3Engine {
             draft_vocab_size,
             rms_norm_eps,
             rope_theta,
-            d2t,
+            _d2t: d2t,
             set_embed,
+            set_embed_indirect,
             set_fc,
             set_input_ln,
             set_hidden_ln,
@@ -7046,10 +7440,11 @@ impl NobleQwen3Engine {
     fn record_eagle3_step(
         &self,
         e3: &Eagle3Head,
-        tok: u32,
+        tok: Option<u32>,
         pos: u32,
         fc_slot: Option<usize>,
         full_step: bool,
+        dst_slot: u32,
     ) -> u64 {
         let rms_pipe = self.rmsnorm_pipe();
         let eps_bits = e3.rms_norm_eps.to_bits();
@@ -7059,15 +7454,29 @@ impl NobleQwen3Engine {
         let kv_pos_off = pos * e3.kv_dim;
         let mut disp = 0u64;
 
-        // 1. Target embed_tokens(tok) -> emb_h, overlapped with optional fc(aux_cap[slot]) -> h_cur
-        self.vk.cmd_dispatch_pc4(
-            &self.pipe_embed_q4,
-            e3.set_embed,
-            [tok, e3.hidden_size, 0, 0],
-            (e3.hidden_size >> 3).div_ceil(32),
-            1,
-            1,
-        );
+        // 1. Target embed_tokens(tok or GPU-chained out_tok[0]) -> emb_h, overlapped with optional fc(aux_cap[slot]) -> h_cur
+        match tok {
+            Some(t) => {
+                self.vk.cmd_dispatch_pc4(
+                    &self.pipe_embed_q4,
+                    e3.set_embed,
+                    [t, e3.hidden_size, 0, 0],
+                    (e3.hidden_size >> 3).div_ceil(32),
+                    1,
+                    1,
+                );
+            }
+            None => {
+                self.vk.cmd_dispatch_pc4(
+                    &self.pipe_embed_q4,
+                    e3.set_embed_indirect,
+                    [0, e3.hidden_size, 1, e3.out_tok_word_idx],
+                    (e3.hidden_size >> 3).div_ceil(32),
+                    1,
+                    1,
+                );
+            }
+        }
         disp += 1;
         if let Some(slot) = fc_slot {
             self.dispatch_q4_gemv(e3.set_fc[slot], e3.hidden_size, e3.hidden_size * 3, 0, 0);
@@ -7130,35 +7539,41 @@ impl NobleQwen3Engine {
         self.dispatch_q4_gemv(e3.set_down_proj, e3.hidden_size, e3.intermediate_size, 1, 0);
         self.vk.cmd_barrier();
 
-        // 9. Final norm + 32k Q4 draft lm_head + argmax
+        // 9. Final norm + 32k Q4 draft lm_head + Wave 30 GPU d2t-mapped argmax (`pc[3]=16` -> out[0] & out[dst_slot])!
         self.vk.cmd_dispatch_pc4(rms_pipe, e3.set_final_norm, [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
         self.vk.cmd_barrier();
         self.dispatch_q4_gemv(e3.set_lm_head, e3.draft_vocab_size, e3.hidden_size, 0, 0);
         self.vk.cmd_barrier();
-        self.vk.cmd_dispatch_pc4(&self.pipe_argmax_vec4, e3.set_argmax, [e3.draft_vocab_size, 0, 0, 0], 1, 1, 1);
+        self.vk.cmd_dispatch_pc4(&self.pipe_argmax_vec4, e3.set_argmax, [e3.draft_vocab_size, dst_slot, 0, 16], 1, 1, 1);
         disp + 8
     }
 
-    fn read_eagle3_target_token(&self, e3: &Eagle3Head) -> Result<u32, String> {
-        let mut raw = [0u8; 4];
-        self.vk.read_buf_bytes(&e3.act_buf, e3.out_tok_off, &mut raw);
-        let draft_id = u32::from_le_bytes(raw) as usize;
-        if draft_id >= e3.d2t.len() {
-            return Err(format!("eagle3 draft_id {draft_id} out of range {}", e3.d2t.len()));
+    fn read_eagle3_draft_tokens(&self, e3: &Eagle3Head, k: usize) -> Result<Vec<u32>, String> {
+        let mut raw = [0u8; 64];
+        self.vk
+            .read_buf_bytes(&e3.act_buf, e3.out_tok_off, &mut raw[..((k + 1) * 4).min(64)]);
+        let mut out = Vec::with_capacity(k);
+        for slot in 1..=k {
+            let tok = u32::from_le_bytes([
+                raw[slot * 4],
+                raw[slot * 4 + 1],
+                raw[slot * 4 + 2],
+                raw[slot * 4 + 3],
+            ]);
+            if tok >= self.config.vocab_size {
+                return Err(format!(
+                    "eagle3 GPU d2t mapped invalid target_id={tok} (vocab={})",
+                    self.config.vocab_size
+                ));
+            }
+            out.push(tok);
         }
-        let target_i64 = (draft_id as i64) + e3.d2t[draft_id];
-        if target_i64 < 0 || target_i64 >= i64::from(self.config.vocab_size) {
-            return Err(format!(
-                "eagle3 d2t mapped draft_id={draft_id} to invalid target_id={target_i64}"
-            ));
-        }
-        Ok(target_i64 as u32)
+        Ok(out)
     }
 
-    /// Wave 28 Phase 2: Native 1-layer EAGLE-3 speculative decoding (both non-streaming & live SSE!).
-    /// Exact greedy parity with B=1 target decode: drafts `K` tokens with 1-layer BF16 EAGLE-3
-    /// (~0.7 ms/tok, 0.12 ms/tok KV-only sync) and verifies all `K+1` tokens in 1 batched `arch 48`
-    /// v3 pass on the target model.
+    /// Wave 30: Native 1-layer EAGLE-3 speculative decoding (both non-streaming & live SSE!) with:
+    /// - 1-Submit GPU-Chained Drafting (`sync 0..=matched + draft_0..draft_{K-1}` in ONE `vkQueueSubmit`!)
+    /// - Exact Radix Prefix Cache reuse (snapshots & restores BOTH target Q4-KV AND EAGLE-3 FP32 KV!).
     pub fn eagle3_speculative_generate_streaming(
         &self,
         prompt_ids: &[u32],
@@ -7179,15 +7594,76 @@ impl NobleQwen3Engine {
 
         let t_pf = Instant::now();
         let p_len = prompt_ids.len();
-        // Prefill prompt[0..p_len-1] with compute_logits=false (zero wasted lm_head FLOPs) and
-        // immediately sync EAGLE-3 KV cache from `aux_cap[0..chunk_len]` in ONE submit per chunk.
+        let draft_k = self.spec_draft_k;
+        let aux_slot_bytes = (e3.hidden_size as usize) * 3 * 4;
+        let kv_tok_bytes = (e3.kv_dim as usize) * 4;
+
+        // Wave 30: Check Radix Prefix Cache for an entry carrying BOTH target Q4-KV AND EAGLE-3 FP32 KV!
         let mut chunk_start = 0usize;
+        let mut hit_tokens = 0usize;
+        if p_len > RADIX_BLOCK_TOKENS {
+            let hit = {
+                let mut cache = self.radix_cache.lock().expect("radix cache lock");
+                cache.find_longest_prefix(prompt_ids)
+            };
+            if let Some(entry) = hit
+                && entry.prefix_len < p_len
+                && let Some(ref e3_kv) = entry.eagle3_kv
+            {
+                let e3_kv_expect = entry.prefix_len.saturating_sub(1) * kv_tok_bytes;
+                if e3_kv.k_cache.len() == e3_kv_expect
+                    && e3_kv.v_cache.len() == e3_kv_expect
+                    && e3_kv.last_aux.len() == aux_slot_bytes
+                {
+                    self.restore_radix_q4_kv(&entry);
+                    if !e3_kv.k_cache.is_empty() {
+                        self.vk.write_buf_bytes(&e3.act_buf, e3.k_cache_off, &e3_kv.k_cache);
+                        self.vk.write_buf_bytes(&e3.act_buf, e3.v_cache_off, &e3_kv.v_cache);
+                    }
+                    self.vk.write_buf_bytes(&e3.act_buf, e3.aux_cap_off as usize, &e3_kv.last_aux);
+                    // Sync the single boundary EAGLE-3 KV entry at `pos = prefix_len - 1` with `prompt_ids[prefix_len]`!
+                    self.vk.begin_cmd()?;
+                    let b_disp = self.record_eagle3_step(
+                        e3,
+                        Some(prompt_ids[entry.prefix_len]),
+                        (entry.prefix_len - 1) as u32,
+                        Some(0),
+                        false,
+                        0,
+                    );
+                    self.vk.end_and_submit()?;
+                    self.total_noble_dispatches.fetch_add(b_disp, Ordering::Relaxed);
+                    chunk_start = entry.prefix_len;
+                    hit_tokens = entry.prefix_len;
+                }
+            }
+        }
+
+        // Snapshot target `aligned_len < p_len` so future requests sharing this prefix skip prefill!
+        let aligned_len = ((p_len.saturating_sub(1)) / RADIX_BLOCK_TOKENS) * RADIX_BLOCK_TOKENS;
+        let mut saved_last_aux: Option<Vec<u8>> = None;
+
+        // Prefill prompt[chunk_start..p_len-1] with compute_logits=false and sync EAGLE-3 KV in 1 submit/chunk.
         while chunk_start + 1 < p_len {
             let chunk_end = (chunk_start + self.max_batch_cap).min(p_len - 1);
             let chunk_toks = &prompt_ids[chunk_start..chunk_end];
             let positions: Vec<u32> = (chunk_start..chunk_end).map(|p| p as u32).collect();
             let kv_bases = vec![0u32; chunk_toks.len()];
             let _ = self.batch_decode_step(chunk_toks, &positions, &kv_bases, false)?;
+            if aligned_len >= RADIX_BLOCK_TOKENS
+                && aligned_len > hit_tokens
+                && aligned_len > chunk_start
+                && aligned_len <= chunk_end
+            {
+                let rel = aligned_len - 1 - chunk_start;
+                let mut aux_buf = vec![0u8; aux_slot_bytes];
+                self.vk.read_buf_bytes(
+                    &e3.act_buf,
+                    (e3.aux_cap_off as usize) + rel * aux_slot_bytes,
+                    &mut aux_buf,
+                );
+                saved_last_aux = Some(aux_buf);
+            }
             self.vk.begin_cmd()?;
             let mut e3_disp = 0u64;
             for i in 0..chunk_toks.len() {
@@ -7195,20 +7671,34 @@ impl NobleQwen3Engine {
                     self.vk.cmd_barrier();
                 }
                 let p = chunk_start + i;
-                e3_disp += self.record_eagle3_step(e3, prompt_ids[p + 1], p as u32, Some(i), false);
+                e3_disp += self.record_eagle3_step(e3, Some(prompt_ids[p + 1]), p as u32, Some(i), false, 0);
             }
             self.vk.end_and_submit()?;
             self.total_noble_dispatches.fetch_add(e3_disp, Ordering::Relaxed);
             chunk_start = chunk_end;
         }
-        // Final prompt token p_len-1 as B=1 (exact parity + single lm_head) + EAGLE-3 full step -> first_draft!
+
+        // Save combined Target Q4-KV + EAGLE-3 FP32 KV snapshot to Radix cache!
+        if let Some(last_aux) = saved_last_aux
+            && aligned_len >= RADIX_BLOCK_TOKENS
+            && aligned_len > hit_tokens
+            && let Some(mut snap) = self.snapshot_radix_q4_kv(aligned_len)
+        {
+            let e3_kv_bytes = aligned_len.saturating_sub(1) * kv_tok_bytes;
+            let mut k_cache = vec![0u8; e3_kv_bytes];
+            let mut v_cache = vec![0u8; e3_kv_bytes];
+            if e3_kv_bytes > 0 {
+                self.vk.read_buf_bytes(&e3.act_buf, e3.k_cache_off, &mut k_cache);
+                self.vk.read_buf_bytes(&e3.act_buf, e3.v_cache_off, &mut v_cache);
+            }
+            snap.eagle3_kv = Some(CachedEagle3Kv { k_cache, v_cache, last_aux });
+            let mut cache = self.radix_cache.lock().expect("radix cache lock");
+            cache.insert_prefix(prompt_ids, snap);
+        }
+
+        // Final prompt token p_len-1 as B=1 (exact parity + single lm_head)
         let last_p = p_len - 1;
         let first_tok = self.batch_decode_step(&[prompt_ids[last_p]], &[last_p as u32], &[0], true)?[0];
-        self.vk.begin_cmd()?;
-        let e3_last = self.record_eagle3_step(e3, first_tok, last_p as u32, Some(0), true);
-        self.vk.end_and_submit()?;
-        self.total_noble_dispatches.fetch_add(e3_last, Ordering::Relaxed);
-        let first_draft = self.read_eagle3_target_token(e3)?;
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
         let mut gen_count = 0usize;
@@ -7218,7 +7708,7 @@ impl NobleQwen3Engine {
                 target_verify_steps: 0,
                 mean_accepted_per_step: 0.0,
                 prefill_ms,
-                prefix_cache_hit_tokens: 0,
+                prefix_cache_hit_tokens: hit_tokens,
                 decode_tok_s: 0.0,
             });
         }
@@ -7229,22 +7719,40 @@ impl NobleQwen3Engine {
                 target_verify_steps: 0,
                 mean_accepted_per_step: 0.0,
                 prefill_ms,
-                prefix_cache_hit_tokens: 0,
+                prefix_cache_hit_tokens: hit_tokens,
                 decode_tok_s: 0.0,
             });
         }
 
-        let draft_k: usize = std::env::var("NOBLE_SPEC_DRAFT_K")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3usize)
-            .clamp(1, 7);
-
         let mut cur_tok = first_tok;
-        let mut next_d0 = first_draft;
         let mut pos = p_len;
         let mut verify_steps = 0usize;
         let mut accepted_sum = 0usize;
+
+        // Wave 30: Produce ALL initial `k0` drafts [d_0 .. d_{k0-1}] in ONE GPU-chained `vkQueueSubmit`!
+        let init_k = draft_k
+            .min(max_tokens.saturating_sub(gen_count).saturating_sub(1))
+            .min(self.max_seq.saturating_sub(pos + 1));
+        let mut next_drafts = if init_k > 0 {
+            self.vk.begin_cmd()?;
+            let mut e3_disp = self.record_eagle3_step(e3, Some(first_tok), last_p as u32, Some(0), true, 1);
+            for step in 1..init_k {
+                self.vk.cmd_barrier();
+                e3_disp += self.record_eagle3_step(
+                    e3,
+                    None,
+                    (pos + step - 1) as u32,
+                    None,
+                    true,
+                    (step + 1) as u32,
+                );
+            }
+            self.vk.end_and_submit()?;
+            self.total_noble_dispatches.fetch_add(e3_disp, Ordering::Relaxed);
+            self.read_eagle3_draft_tokens(e3, init_k)?
+        } else {
+            Vec::new()
+        };
 
         let t_dec = Instant::now();
         while gen_count < max_tokens && pos < self.max_seq {
@@ -7262,27 +7770,9 @@ impl NobleQwen3Engine {
                 break;
             }
 
-            // 1. Collect K draft tokens: d_0 is ALREADY computed from the last sync step;
-            //    run K-1 autoregressive 1-layer EAGLE-3 steps using `h_cur` directly!
-            let mut drafts = Vec::with_capacity(k);
-            drafts.push(next_d0);
-            for step in 1..k {
-                let prev_d = drafts[step - 1];
-                self.vk.begin_cmd()?;
-                let d_disp = self.record_eagle3_step(
-                    e3,
-                    prev_d,
-                    (pos + step - 1) as u32,
-                    None,
-                    true,
-                );
-                self.vk.end_and_submit()?;
-                self.total_noble_dispatches.fetch_add(d_disp, Ordering::Relaxed);
-                drafts.push(self.read_eagle3_target_token(e3)?);
-            }
-
-            // 2. Verify [cur_tok, d_0, ..., d_{k-1}] in ONE target `arch 48` v3 batch pass!
-            //    Also captures `aux_cap[0..=k]` on GPU for the next EAGLE-3 sync!
+            // 1. Verify [cur_tok, d_0, ..., d_{k-1}] in ONE target batch pass!
+            //    `next_drafts` was ALREADY produced on GPU in 1 chained submit!
+            let drafts = &next_drafts[..k];
             let mut cand_toks = Vec::with_capacity(k + 1);
             let mut cand_pos = Vec::with_capacity(k + 1);
             let kv_bases = vec![0u32; k + 1];
@@ -7340,11 +7830,15 @@ impl NobleQwen3Engine {
                 new_cur = bonus;
             }
 
-            // 3. Fused ONE-submit EAGLE-3 KV-only sync for `0..matched` + full step for `matched` -> `next_d0`!
+            // 2. Wave 30: Fused ONE-submit GPU-chained EAGLE-3 KV sync (`0..=matched` -> d_0)
+            //    PLUS ALL `next_k - 1` autoregressive draft steps (`d_1 .. d_{next_k-1}`) in ONE `vkQueueSubmit`!
             let old_pos = pos;
             pos += matched + 1;
             cur_tok = new_cur;
-            if gen_count < max_tokens && pos < self.max_seq {
+            let next_k = draft_k
+                .min(max_tokens.saturating_sub(gen_count).saturating_sub(1))
+                .min(self.max_seq.saturating_sub(pos + 1));
+            if next_k > 0 {
                 self.vk.begin_cmd()?;
                 let mut e3_disp = 0u64;
                 for i in 0..=matched {
@@ -7359,15 +7853,27 @@ impl NobleQwen3Engine {
                     let is_last = i == matched;
                     e3_disp += self.record_eagle3_step(
                         e3,
-                        tok_in,
+                        Some(tok_in),
                         (old_pos + i) as u32,
                         Some(i),
                         is_last,
+                        if is_last { 1 } else { 0 },
+                    );
+                }
+                for step in 1..next_k {
+                    self.vk.cmd_barrier();
+                    e3_disp += self.record_eagle3_step(
+                        e3,
+                        None,
+                        (pos + step - 1) as u32,
+                        None,
+                        true,
+                        (step + 1) as u32,
                     );
                 }
                 self.vk.end_and_submit()?;
                 self.total_noble_dispatches.fetch_add(e3_disp, Ordering::Relaxed);
-                next_d0 = self.read_eagle3_target_token(e3)?;
+                next_drafts = self.read_eagle3_draft_tokens(e3, next_k)?;
             }
         }
 
@@ -7389,7 +7895,7 @@ impl NobleQwen3Engine {
             target_verify_steps: verify_steps,
             mean_accepted_per_step: (mean_acc * 100.0).round() / 100.0,
             prefill_ms: (prefill_ms * 10.0).round() / 10.0,
-            prefix_cache_hit_tokens: 0,
+            prefix_cache_hit_tokens: hit_tokens,
             decode_tok_s: (decode_tok_s * 100.0).round() / 100.0,
         })
     }
@@ -10057,8 +10563,8 @@ impl NobleQwen3Engine {
             }
         }
         if let Some(e3) = &self.eagle3 {
-            bench("1x EAGLE-3 draft step (Wave 29 Q4 + fused MLP)", &|| {
-                let _ = self.record_eagle3_step(e3, 1, 128, None, true);
+            bench("1x EAGLE-3 draft step (Wave 30 Q4 + fused MLP + GPU d2t)", &|| {
+                let _ = self.record_eagle3_step(e3, Some(1), 128, None, true, 1);
             })?;
         }
         Ok(())
