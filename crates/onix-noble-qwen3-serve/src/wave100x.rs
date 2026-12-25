@@ -74,6 +74,7 @@ pub struct CachedEagle3Kv {
 #[derive(Clone)]
 pub struct RadixKvEntry {
     pub prefix_len: usize,
+    pub tokens: Vec<u32>,
     pub layers: Vec<CachedLayerQ4Kv>,
     pub eagle3_kv: Option<CachedEagle3Kv>,
 }
@@ -112,37 +113,101 @@ impl RadixKvCache {
         }
     }
 
-    /// Find the longest cached prefix strictly shorter than `prompt_tokens.len()`
-    /// (leaving at least 1 token so final logits are always freshly evaluated).
-    pub fn find_longest_prefix(&mut self, prompt_tokens: &[u32]) -> Option<RadixKvEntry> {
+    /// Wave 31: Find the longest cached prefix at ANY token boundary strictly shorter than
+    /// `prompt_tokens.len()` (leaving at least 1 token so final logits are always freshly evaluated).
+    /// Returns `(entry, lcp_len)` where `lcp_len <= entry.prefix_len` is the exact shared prefix length.
+    pub fn find_longest_prefix(&mut self, prompt_tokens: &[u32]) -> Option<(RadixKvEntry, usize)> {
         let max_len = prompt_tokens.len().saturating_sub(1);
-        let max_aligned = (max_len / RADIX_BLOCK_TOKENS) * RADIX_BLOCK_TOKENS;
-        if max_aligned < RADIX_BLOCK_TOKENS {
+        if max_len < RADIX_BLOCK_TOKENS {
             return None;
         }
-        let mut len = max_aligned;
-        while len >= RADIX_BLOCK_TOKENS {
+        // 1. RAM true token-boundary LCP scan (O(entries * lcp) ~ <2 us for 32 entries):
+        //    hits shared system prompts + multi-turn prefixes at ANY token boundary!
+        let mut best_ram: Option<([u8; 32], usize, bool)> = None;
+        for (key, entry) in &self.entries {
+            let lcp = if !entry.tokens.is_empty() {
+                entry
+                    .tokens
+                    .iter()
+                    .zip(prompt_tokens.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(entry.prefix_len)
+                    .min(max_len)
+            } else if entry.prefix_len <= max_len
+                && hash_token_prefix(&prompt_tokens[..entry.prefix_len]) == *key
+            {
+                entry.prefix_len
+            } else {
+                0
+            };
+            if lcp >= RADIX_BLOCK_TOKENS {
+                let has_e3 = entry.eagle3_kv.is_some();
+                let better = match best_ram {
+                    None => true,
+                    Some((_, prev_lcp, prev_e3)) => {
+                        lcp > prev_lcp || (lcp == prev_lcp && has_e3 && !prev_e3)
+                    }
+                };
+                if better {
+                    best_ram = Some((*key, lcp, has_e3));
+                }
+            }
+        }
+        let best_ram_lcp = best_ram.map(|(_, l, _)| l).unwrap_or(0);
+
+        // 2. Check Noble Store Castore on disk for any exact longer prefix (exact max_len or 32-tok blocks)
+        let mut disk_candidates: Vec<usize> = Vec::new();
+        if max_len > best_ram_lcp {
+            disk_candidates.push(max_len);
+        }
+        let mut bl = (max_len / RADIX_BLOCK_TOKENS) * RADIX_BLOCK_TOKENS;
+        while bl > best_ram_lcp && bl >= RADIX_BLOCK_TOKENS {
+            if bl != max_len {
+                disk_candidates.push(bl);
+            }
+            bl = bl.saturating_sub(RADIX_BLOCK_TOKENS);
+        }
+        for len in disk_candidates {
             let key = hash_token_prefix(&prompt_tokens[..len]);
-            if let Some(entry) = self.entries.get(&key).cloned() {
-                self.total_hits += 1;
-                self.total_hit_tokens += entry.prefix_len as u64;
-                return Some(entry);
+            if let Some(mut entry) = self.load_from_disk(&key, len) {
+                if entry.tokens.is_empty() {
+                    entry.tokens = prompt_tokens[..len].to_vec();
+                }
+                let lcp = entry
+                    .tokens
+                    .iter()
+                    .zip(prompt_tokens.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(entry.prefix_len)
+                    .min(max_len);
+                if lcp >= RADIX_BLOCK_TOKENS {
+                    self.total_hits += 1;
+                    self.total_hit_tokens += lcp as u64;
+                    self.castore_verified_hits += 1;
+                    self.insert_ram(key, entry.clone());
+                    return Some((entry, lcp));
+                }
             }
-            if let Some(entry) = self.load_from_disk(&key, len) {
-                self.total_hits += 1;
-                self.total_hit_tokens += entry.prefix_len as u64;
-                self.castore_verified_hits += 1;
-                self.insert_ram(key, entry.clone());
-                return Some(entry);
-            }
-            len = len.saturating_sub(RADIX_BLOCK_TOKENS);
+        }
+
+        if let Some((key, lcp, _)) = best_ram
+            && let Some(entry) = self.entries.get(&key).cloned()
+        {
+            self.total_hits += 1;
+            self.total_hit_tokens += lcp as u64;
+            return Some((entry, lcp));
         }
         None
     }
 
-    pub fn insert_prefix(&mut self, prompt_tokens: &[u32], entry: RadixKvEntry) {
+    pub fn insert_prefix(&mut self, prompt_tokens: &[u32], mut entry: RadixKvEntry) {
         if entry.prefix_len < RADIX_BLOCK_TOKENS || entry.prefix_len > prompt_tokens.len() {
             return;
+        }
+        if entry.tokens.len() != entry.prefix_len {
+            entry.tokens = prompt_tokens[..entry.prefix_len].to_vec();
         }
         let key = hash_token_prefix(&prompt_tokens[..entry.prefix_len]);
         self.save_to_disk(&key, &entry);
@@ -197,6 +262,13 @@ impl RadixKvCache {
             blob.extend_from_slice(&e3.k_cache);
             blob.extend_from_slice(&e3.v_cache);
             blob.extend_from_slice(&e3.last_aux);
+        }
+        if !entry.tokens.is_empty() {
+            blob.extend_from_slice(b"TOKS");
+            blob.extend_from_slice(&(entry.tokens.len() as u32).to_le_bytes());
+            for &t in &entry.tokens {
+                blob.extend_from_slice(&t.to_le_bytes());
+            }
         }
         let payload_b3 = *blake3::hash(&blob).as_bytes();
         let mut node = Vec::with_capacity(KV_CASTORE_NODE_LEN);
@@ -373,10 +445,25 @@ impl RadixKvCache {
                 let v_cache = blob[cur..cur + v_len].to_vec();
                 cur += v_len;
                 let last_aux = blob[cur..cur + a_len].to_vec();
+                cur += a_len;
                 eagle3_kv = Some(CachedEagle3Kv { k_cache, v_cache, last_aux });
             }
         }
-        Some(RadixKvEntry { prefix_len: plen, layers, eagle3_kv })
+        let mut tokens = Vec::new();
+        if cur + 8 <= blob.len() && &blob[cur..cur + 4] == b"TOKS" {
+            cur += 4;
+            let n_toks = u32::from_le_bytes([blob[cur], blob[cur + 1], blob[cur + 2], blob[cur + 3]]) as usize;
+            cur += 4;
+            if let Some(t_bytes) = n_toks.checked_mul(4)
+                && cur + t_bytes <= blob.len()
+            {
+                tokens.reserve(n_toks);
+                for ch in blob[cur..cur + t_bytes].chunks_exact(4) {
+                    tokens.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                }
+            }
+        }
+        Some(RadixKvEntry { prefix_len: plen, tokens, layers, eagle3_kv })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -680,6 +767,7 @@ mod tests {
         let prompt1: Vec<u32> = (100..140).collect();
         let entry = RadixKvEntry {
             prefix_len: 32,
+            tokens: prompt1[..32].to_vec(),
             layers: vec![CachedLayerQ4Kv {
                 kq: vec![1, 2, 3, 4],
                 km: vec![5, 6, 7, 8],
@@ -693,7 +781,8 @@ mod tests {
             cache.insert_prefix(&prompt1, entry.clone());
             let mut prompt2 = prompt1[..32].to_vec();
             prompt2.extend_from_slice(&[999, 1000, 1001]);
-            let hit = cache.find_longest_prefix(&prompt2).expect("RAM prefix hit");
+            let (hit, lcp) = cache.find_longest_prefix(&prompt2).expect("RAM prefix hit");
+            assert_eq!(lcp, 32);
             assert_eq!(hit.prefix_len, 32);
             assert_eq!(hit.layers[0].kq, vec![1, 2, 3, 4]);
         }
@@ -702,11 +791,36 @@ mod tests {
             let mut cache = RadixKvCache::new(4, Some(tmp.clone()));
             let mut prompt3 = prompt1[..32].to_vec();
             prompt3.push(777);
-            let hit = cache.find_longest_prefix(&prompt3).expect("NVMe castore prefix hit");
+            let (hit, lcp) = cache.find_longest_prefix(&prompt3).expect("NVMe castore prefix hit");
+            assert_eq!(lcp, 32);
             assert_eq!(hit.prefix_len, 32);
+            assert_eq!(hit.tokens, prompt1[..32]);
             assert_eq!(hit.layers[0].vm, vec![13, 14, 15, 16]);
             assert_eq!(cache.castore_verified_hits, 1);
             assert_eq!(cache.castore_tamper_rejections, 0);
+        }
+        // Wave 31: Mid-block shared system prompt (50 tokens) + Question A vs Question B -> exact 50-tok LCP hit!
+        {
+            let mut cache = RadixKvCache::new(4, None);
+            let mut prompt_a: Vec<u32> = (1000..1050).collect();
+            prompt_a.extend_from_slice(&(2000..2030).collect::<Vec<u32>>()); // 80 tokens
+            let entry_a = RadixKvEntry {
+                prefix_len: 80,
+                tokens: prompt_a.clone(),
+                layers: vec![CachedLayerQ4Kv {
+                    kq: vec![7u8; 80],
+                    km: vec![8u8; 80],
+                    vq: vec![9u8; 80],
+                    vm: vec![10u8; 80],
+                }],
+                eagle3_kv: None,
+            };
+            cache.insert_prefix(&prompt_a, entry_a);
+            let mut prompt_b: Vec<u32> = (1000..1050).collect(); // exact 50-tok shared prefix (NOT multiple of 32!)
+            prompt_b.extend_from_slice(&(3000..3025).collect::<Vec<u32>>());
+            let (hit_b, lcp_b) = cache.find_longest_prefix(&prompt_b).expect("Wave 31 mid-block LCP hit");
+            assert_eq!(lcp_b, 50);
+            assert_eq!(hit_b.prefix_len, 80);
         }
         // Negative control 1: rogue extra file inside KV castore dir MUST fail closed
         {

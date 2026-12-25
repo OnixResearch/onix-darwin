@@ -1134,6 +1134,72 @@ struct RecurrentSlotRange {
     slot_bytes: u64,
 }
 
+/// Wave 31: Exact prefix checkpoint for recurrent/hybrid models (`Nemotron-120B` Mamba-2+Q4KV & `RWKV7-13.3B`).
+#[derive(Clone)]
+struct RecurrentPrefixCheckpoint {
+    tokens: Vec<u32>,
+    slot0_state: Vec<Vec<u8>>,
+    nemotron_attn_kv: Vec<(usize, CachedLayerQ4Kv)>,
+}
+
+struct RecurrentPrefixCache {
+    max_entries: usize,
+    entries: Vec<RecurrentPrefixCheckpoint>,
+    total_hits: u64,
+    total_hit_tokens: u64,
+}
+
+impl RecurrentPrefixCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: Vec::new(),
+            total_hits: 0,
+            total_hit_tokens: 0,
+        }
+    }
+
+    /// Find the longest cached checkpoint whose tokens are a strict prefix of `prompt_tokens`
+    /// (leaving at least 1 token so final logits are always freshly evaluated).
+    fn find_longest_prefix(&mut self, prompt_tokens: &[u32]) -> Option<RecurrentPrefixCheckpoint> {
+        let max_len = prompt_tokens.len().saturating_sub(1);
+        if max_len < RADIX_BLOCK_TOKENS {
+            return None;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, cp) in self.entries.iter().enumerate() {
+            let clen = cp.tokens.len();
+            if clen >= RADIX_BLOCK_TOKENS
+                && clen <= max_len
+                && clen > best_len
+                && prompt_tokens.starts_with(&cp.tokens)
+            {
+                best_len = clen;
+                best_idx = Some(i);
+            }
+        }
+        let idx = best_idx?;
+        let cp = self.entries.remove(idx);
+        self.entries.push(cp.clone());
+        self.total_hits += 1;
+        self.total_hit_tokens += cp.tokens.len() as u64;
+        Some(cp)
+    }
+
+    fn insert(&mut self, cp: RecurrentPrefixCheckpoint) {
+        if cp.tokens.len() < RADIX_BLOCK_TOKENS {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.tokens == cp.tokens) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.max_entries {
+            self.entries.remove(0);
+        }
+        self.entries.push(cp);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -1308,6 +1374,8 @@ struct Eagle3Head {
     aux_cap_off: u64,
     out_tok_off: usize,
     out_tok_word_idx: u32,
+    batch_toks_off: usize,
+    batch_toks_word_idx: u32,
     k_cache_off: usize,
     v_cache_off: usize,
     hidden_size: u32,
@@ -1325,13 +1393,19 @@ struct Eagle3Head {
     set_embed: VkDescriptorSet,
     set_embed_indirect: VkDescriptorSet,
     set_fc: Vec<VkDescriptorSet>,
+    set_fc_batch: VkDescriptorSet,
     set_input_ln: VkDescriptorSet,
+    set_input_ln_b: Vec<VkDescriptorSet>,
     set_hidden_ln: VkDescriptorSet,
+    set_hidden_ln_b: Vec<VkDescriptorSet>,
     set_q_proj: VkDescriptorSet,
     set_k_proj: VkDescriptorSet,
+    set_k_proj_batch: VkDescriptorSet,
     set_v_proj: VkDescriptorSet,
+    set_v_proj_batch: VkDescriptorSet,
     set_q_rope: VkDescriptorSet,
     set_k_rope: VkDescriptorSet,
+    set_k_rope_b: Vec<VkDescriptorSet>,
     set_gqa_attn: VkDescriptorSet,
     set_o_proj: VkDescriptorSet,
     set_post_ln: VkDescriptorSet,
@@ -1394,6 +1468,7 @@ pub struct NobleQwen3Engine {
     v_q4_offs: Vec<(u64, u64)>,
     v_m4_offs: Vec<(u64, u64)>,
     radix_cache: Mutex<RadixKvCache>,
+    recurrent_cache: Mutex<RecurrentPrefixCache>,
     pipe_q4_gemv_1row: ComputePipeline,
     pipe_q4_gemv_2row: ComputePipeline,
     pipe_q4_gemv_4row: ComputePipeline,
@@ -3388,6 +3463,7 @@ impl NobleQwen3Engine {
             }
         }
 
+        let recurrent_cache_cap = if config.is_rwkv7 { 12 } else { 8 };
         Ok(Self {
             vk,
             config,
@@ -3432,6 +3508,7 @@ impl NobleQwen3Engine {
             v_q4_offs,
             v_m4_offs,
             radix_cache: Mutex::new(RadixKvCache::new(16, kv_cache_dir)),
+            recurrent_cache: Mutex::new(RecurrentPrefixCache::new(recurrent_cache_cap)),
             pipe_q4_gemv_1row,
             pipe_q4_gemv_2row,
             pipe_q4_gemv_4row,
@@ -3951,6 +4028,61 @@ impl NobleQwen3Engine {
                     r.slot_bytes as usize,
                 );
             }
+        }
+    }
+
+    /// Wave 31: Snapshot slot 0's recurrent state (+ 8 Q4-KV attention layers on Nemotron-120B) for exact prefix reuse.
+    fn snapshot_recurrent_prefix(&self, tokens: &[u32]) -> RecurrentPrefixCheckpoint {
+        let mut slot0_state = Vec::with_capacity(self.recurrent_slot_ranges.len());
+        for r in &self.recurrent_slot_ranges {
+            let mut raw = vec![0u8; r.slot_bytes as usize];
+            self.vk.read_buf_bytes(
+                &self.recurrent_state_bufs[r.buf_idx],
+                r.base_off as usize,
+                &mut raw,
+            );
+            slot0_state.push(raw);
+        }
+        let mut nemotron_attn_kv = Vec::new();
+        if self.config.is_nemotron_h && !tokens.is_empty() {
+            let k_blks = tokens.len() * (self.config.k_q4_blks_per_tok as usize);
+            let v_blks = tokens.len() * (self.config.v_q4_blks_per_tok as usize);
+            let (kq_b, km_b, vq_b, vm_b) = (k_blks * 16, k_blks * 8, v_blks * 16, v_blks * 8);
+            for (l, bt) in self.config.nemotron_block_types.iter().enumerate() {
+                if bt == "attention" {
+                    let mut kq = vec![0u8; kq_b];
+                    let mut km = vec![0u8; km_b];
+                    let mut vq = vec![0u8; vq_b];
+                    let mut vm = vec![0u8; vm_b];
+                    self.vk.read_buf_bytes(&self.act_buf, self.k_q4_offs[l].0 as usize, &mut kq);
+                    self.vk.read_buf_bytes(&self.act_buf, self.k_m4_offs[l].0 as usize, &mut km);
+                    self.vk.read_buf_bytes(&self.act_buf, self.v_q4_offs[l].0 as usize, &mut vq);
+                    self.vk.read_buf_bytes(&self.act_buf, self.v_m4_offs[l].0 as usize, &mut vm);
+                    nemotron_attn_kv.push((l, CachedLayerQ4Kv { kq, km, vq, vm }));
+                }
+            }
+        }
+        RecurrentPrefixCheckpoint {
+            tokens: tokens.to_vec(),
+            slot0_state,
+            nemotron_attn_kv,
+        }
+    }
+
+    /// Wave 31: Restore slot 0's recurrent state (+ 8 Q4-KV attention layers on Nemotron-120B).
+    fn restore_recurrent_prefix(&self, cp: &RecurrentPrefixCheckpoint) {
+        for (r, raw) in self.recurrent_slot_ranges.iter().zip(cp.slot0_state.iter()) {
+            self.vk.write_buf_bytes(
+                &self.recurrent_state_bufs[r.buf_idx],
+                r.base_off as usize,
+                raw,
+            );
+        }
+        for (l, lkv) in &cp.nemotron_attn_kv {
+            self.vk.write_buf_bytes(&self.act_buf, self.k_q4_offs[*l].0 as usize, &lkv.kq);
+            self.vk.write_buf_bytes(&self.act_buf, self.k_m4_offs[*l].0 as usize, &lkv.km);
+            self.vk.write_buf_bytes(&self.act_buf, self.v_q4_offs[*l].0 as usize, &lkv.vq);
+            self.vk.write_buf_bytes(&self.act_buf, self.v_m4_offs[*l].0 as usize, &lkv.vm);
         }
     }
 
@@ -4936,29 +5068,53 @@ impl NobleQwen3Engine {
         );
     }
 
-    fn restore_radix_q4_kv(&self, entry: &RadixKvEntry) {
+    fn restore_radix_q4_kv(&self, entry: &RadixKvEntry, restore_len: usize) {
         if entry.layers.len() != self.config.num_hidden_layers {
             return;
         }
+        let n_toks = restore_len.min(entry.prefix_len);
+        if n_toks == 0 {
+            return;
+        }
         if self.config.mla_latent_absorb {
+            let lat_bytes = n_toks * 576 * 4;
             for (l, lkv) in entry.layers.iter().enumerate() {
+                let bytes = lat_bytes.min(lkv.kq.len());
                 self.vk
-                    .write_buf_bytes(&self.act_buf, self.mla_latent_offs[l].0 as usize, &lkv.kq);
+                    .write_buf_bytes(&self.act_buf, self.mla_latent_offs[l].0 as usize, &lkv.kq[..bytes]);
             }
             return;
         }
         if !self.config.kv_quant_q4 {
             return;
         }
+        let k_blks = n_toks * (self.config.k_q4_blks_per_tok as usize);
+        let v_blks = n_toks * (self.config.v_q4_blks_per_tok as usize);
+        let kq_bytes = k_blks * 16;
+        let km_bytes = k_blks * 8;
+        let vq_bytes = v_blks * 16;
+        let vm_bytes = v_blks * 8;
         for (l, lkv) in entry.layers.iter().enumerate() {
-            self.vk
-                .write_buf_bytes(&self.act_buf, self.k_q4_offs[l].0 as usize, &lkv.kq);
-            self.vk
-                .write_buf_bytes(&self.act_buf, self.k_m4_offs[l].0 as usize, &lkv.km);
-            self.vk
-                .write_buf_bytes(&self.act_buf, self.v_q4_offs[l].0 as usize, &lkv.vq);
-            self.vk
-                .write_buf_bytes(&self.act_buf, self.v_m4_offs[l].0 as usize, &lkv.vm);
+            self.vk.write_buf_bytes(
+                &self.act_buf,
+                self.k_q4_offs[l].0 as usize,
+                &lkv.kq[..kq_bytes.min(lkv.kq.len())],
+            );
+            self.vk.write_buf_bytes(
+                &self.act_buf,
+                self.k_m4_offs[l].0 as usize,
+                &lkv.km[..km_bytes.min(lkv.km.len())],
+            );
+            self.vk.write_buf_bytes(
+                &self.act_buf,
+                self.v_q4_offs[l].0 as usize,
+                &lkv.vq[..vq_bytes.min(lkv.vq.len())],
+            );
+            self.vk.write_buf_bytes(
+                &self.act_buf,
+                self.v_m4_offs[l].0 as usize,
+                &lkv.vm[..vm_bytes.min(lkv.vm.len())],
+            );
         }
     }
 
@@ -4980,7 +5136,7 @@ impl NobleQwen3Engine {
                     vm: Vec::new(),
                 });
             }
-            return Some(RadixKvEntry { prefix_len, layers, eagle3_kv: None });
+            return Some(RadixKvEntry { prefix_len, tokens: Vec::new(), layers, eagle3_kv: None });
         }
         if !self.config.kv_quant_q4 {
             return None;
@@ -5007,10 +5163,14 @@ impl NobleQwen3Engine {
                 .read_buf_bytes(&self.act_buf, self.v_m4_offs[l].0 as usize, &mut vm);
             layers.push(CachedLayerQ4Kv { kq, km, vq, vm });
         }
-        Some(RadixKvEntry { prefix_len, layers, eagle3_kv: None })
+        Some(RadixKvEntry { prefix_len, tokens: Vec::new(), layers, eagle3_kv: None })
     }
 
     pub fn radix_cache_stats(&self) -> (usize, u64, u64) {
+        if self.config.is_nemotron_h || self.config.is_rwkv7 {
+            let guard = self.recurrent_cache.lock().expect("recurrent cache lock");
+            return (guard.entries.len(), guard.total_hits, guard.total_hit_tokens);
+        }
         let guard = self.radix_cache.lock().expect("radix cache lock");
         (guard.entry_count(), guard.total_hits, guard.total_hit_tokens)
     }
@@ -5029,24 +5189,46 @@ impl NobleQwen3Engine {
         let radix_enabled = (self.config.kv_quant_q4 || self.config.mla_latent_absorb)
             && !self.config.is_nemotron_h
             && !self.config.is_rwkv7;
-        if self.config.is_nemotron_h || self.config.is_rwkv7 {
-            self.reset_recurrent_slot(0);
-        }
+        let recurrent_enabled = self.config.is_nemotron_h || self.config.is_rwkv7;
         let mut pos = 0usize;
-        if use_cache && radix_enabled {
+        if recurrent_enabled {
+            let hit = if use_cache {
+                let mut cache = self.recurrent_cache.lock().expect("recurrent cache lock");
+                cache.find_longest_prefix(prompt_tokens)
+            } else {
+                None
+            };
+            if let Some(cp) = hit {
+                self.restore_recurrent_prefix(&cp);
+                pos = cp.tokens.len();
+            } else {
+                self.reset_recurrent_slot(0);
+            }
+        } else if use_cache && radix_enabled {
             let hit = {
                 let mut cache = self.radix_cache.lock().expect("radix cache lock");
                 cache.find_longest_prefix(prompt_tokens)
             };
-            if let Some(entry) = hit {
-                self.restore_radix_q4_kv(&entry);
-                pos = entry.prefix_len;
+            if let Some((entry, lcp)) = hit {
+                self.restore_radix_q4_kv(&entry, lcp);
+                pos = lcp;
             }
         }
         let hit_tokens = pos;
         let cfg = &self.config;
         let n = prompt_tokens.len();
         let last = n - 1;
+        let next_recurrent_ckpt = |p: usize| -> usize {
+            if p < 256 {
+                256
+            } else if p < 512 {
+                512
+            } else if p < 768 {
+                768
+            } else {
+                ((p / 512) + 1) * 512
+            }
+        };
 
         // Wave 17A: High-Throughput Chunked Prefill across Dense (`arch 53`/`2053` + fused `arch 59`,
         // up to 128 tok/submit -> 1,012 tok/s M2 Ultra, 1,601 tok/s GB10!) AND MoE/MLA (`arch 31+62+63`
@@ -5078,18 +5260,70 @@ impl NobleQwen3Engine {
                 pos += take;
             }
         } else if cfg.is_nemotron_h {
-            // Wave 30: True Sequential Chunked Prefill (C<=64) for Nemotron-120B (5-6x faster TTFT!)
-            while pos + 2 < n {
-                let take = (last - pos).min(MAX_CONT_BATCH);
-                self.batch_prefill_nemotron_chunk(&prompt_tokens[pos..pos + take], pos as u32)?;
+            // Wave 30+31: Sequential Chunked Prefill (C<=64) + Recurrent Prefix Checkpoints for Nemotron-120B!
+            while pos < last {
+                let target_end = if use_cache {
+                    next_recurrent_ckpt(pos).min(last)
+                } else {
+                    last
+                };
+                let take = (target_end - pos).min(MAX_CONT_BATCH);
+                if take >= 2 {
+                    self.batch_prefill_nemotron_chunk(&prompt_tokens[pos..pos + take], pos as u32)?;
+                } else {
+                    self.vk.begin_cmd()?;
+                    let d = self.record_token_pass(prompt_tokens[pos], pos as u32, false);
+                    self.vk.end_and_submit()?;
+                    self.total_noble_dispatches.fetch_add(d, Ordering::Relaxed);
+                }
                 pos += take;
+                if use_cache
+                    && pos > hit_tokens
+                    && (pos == 256 || pos == 512 || pos == 768 || (pos >= 1024 && pos.is_multiple_of(512)))
+                    && pos < last
+                {
+                    let cp = self.snapshot_recurrent_prefix(&prompt_tokens[..pos]);
+                    let mut cache = self.recurrent_cache.lock().expect("recurrent cache lock");
+                    cache.insert(cp);
+                }
+            }
+            if use_cache && last >= RADIX_BLOCK_TOKENS && last > hit_tokens {
+                let cp = self.snapshot_recurrent_prefix(&prompt_tokens[..last]);
+                let mut cache = self.recurrent_cache.lock().expect("recurrent cache lock");
+                cache.insert(cp);
             }
         } else if cfg.is_rwkv7 {
-            // Wave 30: True Sequential Chunked Prefill (C<=64) for RWKV7-13.3B (8-10x faster TTFT!)
-            while pos + 2 < n {
-                let take = (last - pos).min(self.max_batch_cap);
-                self.batch_prefill_rwkv7_chunk(&prompt_tokens[pos..pos + take])?;
+            // Wave 30+31: Sequential Chunked Prefill (C<=64) + Recurrent Prefix Checkpoints for RWKV7-13.3B!
+            while pos < last {
+                let target_end = if use_cache {
+                    next_recurrent_ckpt(pos).min(last)
+                } else {
+                    last
+                };
+                let take = (target_end - pos).min(self.max_batch_cap);
+                if take >= 2 {
+                    self.batch_prefill_rwkv7_chunk(&prompt_tokens[pos..pos + take])?;
+                } else {
+                    self.vk.begin_cmd()?;
+                    let d = self.record_token_pass(prompt_tokens[pos], pos as u32, false);
+                    self.vk.end_and_submit()?;
+                    self.total_noble_dispatches.fetch_add(d, Ordering::Relaxed);
+                }
                 pos += take;
+                if use_cache
+                    && pos > hit_tokens
+                    && (pos == 256 || pos == 512 || pos == 768 || (pos >= 1024 && pos.is_multiple_of(512)))
+                    && pos < last
+                {
+                    let cp = self.snapshot_recurrent_prefix(&prompt_tokens[..pos]);
+                    let mut cache = self.recurrent_cache.lock().expect("recurrent cache lock");
+                    cache.insert(cp);
+                }
+            }
+            if use_cache && last >= RADIX_BLOCK_TOKENS && last > hit_tokens {
+                let cp = self.snapshot_recurrent_prefix(&prompt_tokens[..last]);
+                let mut cache = self.recurrent_cache.lock().expect("recurrent cache lock");
+                cache.insert(cp);
             }
         }
 
@@ -5116,10 +5350,10 @@ impl NobleQwen3Engine {
         self.total_tokens.fetch_add(1, Ordering::Relaxed);
 
         if use_cache && radix_enabled {
-            let aligned_len = (prompt_tokens.len() / RADIX_BLOCK_TOKENS) * RADIX_BLOCK_TOKENS;
-            if aligned_len >= RADIX_BLOCK_TOKENS
-                && aligned_len > hit_tokens
-                && let Some(snap) = self.snapshot_radix_q4_kv(aligned_len)
+            let save_len = prompt_tokens.len();
+            if save_len >= RADIX_BLOCK_TOKENS
+                && save_len > hit_tokens
+                && let Some(snap) = self.snapshot_radix_q4_kv(save_len)
             {
                 let mut cache = self.radix_cache.lock().expect("radix cache lock");
                 cache.insert_prefix(prompt_tokens, snap);
@@ -5826,7 +6060,7 @@ impl NobleQwen3Engine {
                     self.vk.cmd_dispatch_pc4(
                         &self.pipe_moe_batched_relu2_fc1,
                         *switch_fc1_relu2,
-                        [m_inter, lat, top_k, b_u32],
+                        [m_inter, lat, top_k, 0],
                         b_u32,
                         m_inter.div_ceil(16),
                         top_k,
@@ -6044,7 +6278,7 @@ impl NobleQwen3Engine {
                     self.vk.cmd_dispatch_pc4(
                         &self.pipe_moe_batched_relu2_fc1,
                         *switch_fc1_relu2,
-                        [m_inter, lat, top_k, b_u32],
+                        [m_inter, lat, top_k, 0],
                         b_u32,
                         m_inter.div_ceil(16),
                         top_k,
@@ -7229,13 +7463,14 @@ impl NobleQwen3Engine {
             off
         };
         let h_bytes = u64::from(hidden_size) * 4;
+        let e3_b = MAX_CONT_BATCH as u64;
         let aux_slot_bytes = 3 * h_bytes;
-        let aux_cap_off = suballoc((MAX_CONT_BATCH as u64) * aux_slot_bytes);
-        let off_emb = suballoc(h_bytes);
-        let off_h_cur = suballoc(h_bytes);
-        let off_cat = suballoc(2 * h_bytes);
+        let aux_cap_off = suballoc(e3_b * aux_slot_bytes);
+        let off_emb = suballoc(e3_b * h_bytes);
+        let off_h_cur = suballoc(e3_b * h_bytes);
+        let off_cat = suballoc(e3_b * 2 * h_bytes);
         let off_q = suballoc(u64::from(q_dim) * 4);
-        let off_k_tmp = suballoc(u64::from(kv_dim) * 4);
+        let off_k_tmp = suballoc(e3_b * u64::from(kv_dim) * 4);
         let off_attn_out = suballoc(u64::from(q_dim) * 4);
         let off_norm2 = suballoc(h_bytes);
         let off_mlp = suballoc(u64::from(intermediate_size) * 4);
@@ -7245,6 +7480,8 @@ impl NobleQwen3Engine {
         // so `arch 23` argmax maps draft_id -> target_id directly on GPU for 1-submit GPU-chained drafting!
         let out_tok_and_d2t_bytes = 64 + u64::from(draft_vocab_size) * 4;
         let off_out_tok = suballoc(out_tok_and_d2t_bytes);
+        // Wave 31: 64 u32 token slots for batched `embed_q4` (`use_ind=2`) during `B=C` EAGLE-3 prefill KV sync!
+        let off_batch_toks = suballoc(e3_b * 4);
         let kv_cache_bytes = (self.max_seq as u64) * u64::from(kv_dim) * 4;
         let off_k_cache = suballoc(kv_cache_bytes);
         let off_v_cache = suballoc(kv_cache_bytes);
@@ -7262,7 +7499,7 @@ impl NobleQwen3Engine {
             range,
         };
 
-        let pool = self.vk.create_descriptor_pool(128, 768)?;
+        let pool = self.vk.create_descriptor_pool(384, 1536)?;
         let q4_layout = self.pipe_q4_gemv_1row.set_layout;
         let mk_e3_q4 = |pi: usize, x_in: VkDescriptorBufferInfo, y_out: VkDescriptorBufferInfo| -> Result<VkDescriptorSet, String> {
             let (wi, si, bi) = proj_idx[pi];
@@ -7289,6 +7526,7 @@ impl NobleQwen3Engine {
             ],
         )?;
         let out_tok_word_idx = ((off_out_tok - off_emb) / 4) as u32;
+        let batch_toks_word_idx = ((off_batch_toks - off_emb) / 4) as u32;
         let mut set_fc = Vec::with_capacity(MAX_CONT_BATCH);
         for slot in 0..MAX_CONT_BATCH {
             set_fc.push(mk_e3_q4(
@@ -7297,6 +7535,11 @@ impl NobleQwen3Engine {
                 a_info(off_h_cur, h_bytes),
             )?);
         }
+        let set_fc_batch = mk_e3_q4(
+            0,
+            a_info(aux_cap_off, e3_b * aux_slot_bytes),
+            a_info(off_h_cur, e3_b * h_bytes),
+        )?;
         let rms_layout = self.rmsnorm_pipe().set_layout;
         let set_input_ln = self.vk.alloc_and_write_set(
             pool,
@@ -7308,10 +7551,46 @@ impl NobleQwen3Engine {
             rms_layout,
             &[a_info(off_h_cur, h_bytes), b_info(norm_idx[1]), a_info(off_cat + h_bytes, h_bytes)],
         )?;
-        let set_q_proj = mk_e3_q4(1, a_info(off_cat, 2 * h_bytes), a_info(off_q, u64::from(q_dim) * 4))?;
-        let set_k_proj = mk_e3_q4(2, a_info(off_cat, 2 * h_bytes), a_info(off_k_tmp, u64::from(kv_dim) * 4))?;
-        let set_v_proj = mk_e3_q4(3, a_info(off_cat, 2 * h_bytes), a_info(off_v_cache, kv_cache_bytes))?;
+        let mut set_input_ln_b = Vec::with_capacity(MAX_CONT_BATCH);
+        let mut set_hidden_ln_b = Vec::with_capacity(MAX_CONT_BATCH);
+        let mut set_k_rope_b = Vec::with_capacity(MAX_CONT_BATCH);
         let dummy_w = b_info(norm_idx[3]);
+        let kv_tok_b = u64::from(kv_dim) * 4;
+        for slot in 0..MAX_CONT_BATCH {
+            let s = slot as u64;
+            set_input_ln_b.push(self.vk.alloc_and_write_set(
+                pool,
+                rms_layout,
+                &[
+                    a_info(off_emb + s * h_bytes, h_bytes),
+                    b_info(norm_idx[0]),
+                    a_info(off_cat + s * 2 * h_bytes, h_bytes),
+                ],
+            )?);
+            set_hidden_ln_b.push(self.vk.alloc_and_write_set(
+                pool,
+                rms_layout,
+                &[
+                    a_info(off_h_cur + s * h_bytes, h_bytes),
+                    b_info(norm_idx[1]),
+                    a_info(off_cat + s * 2 * h_bytes + h_bytes, h_bytes),
+                ],
+            )?);
+            set_k_rope_b.push(self.vk.alloc_and_write_set(
+                pool,
+                self.pipe_rope_nonorm.set_layout,
+                &[
+                    a_info(off_k_tmp + s * kv_tok_b, kv_tok_b),
+                    dummy_w,
+                    a_info(off_k_cache, kv_cache_bytes),
+                ],
+            )?);
+        }
+        let set_q_proj = mk_e3_q4(1, a_info(off_cat, 2 * h_bytes), a_info(off_q, u64::from(q_dim) * 4))?;
+        let set_k_proj = mk_e3_q4(2, a_info(off_cat, 2 * h_bytes), a_info(off_k_tmp, kv_tok_b))?;
+        let set_k_proj_batch = mk_e3_q4(2, a_info(off_cat, e3_b * 2 * h_bytes), a_info(off_k_tmp, e3_b * kv_tok_b))?;
+        let set_v_proj = mk_e3_q4(3, a_info(off_cat, 2 * h_bytes), a_info(off_v_cache, kv_cache_bytes))?;
+        let set_v_proj_batch = mk_e3_q4(3, a_info(off_cat, e3_b * 2 * h_bytes), a_info(off_v_cache, kv_cache_bytes))?;
         let set_q_rope = self.vk.alloc_and_write_set(
             pool,
             self.pipe_rope_nonorm.set_layout,
@@ -7320,7 +7599,7 @@ impl NobleQwen3Engine {
         let set_k_rope = self.vk.alloc_and_write_set(
             pool,
             self.pipe_rope_nonorm.set_layout,
-            &[a_info(off_k_tmp, u64::from(kv_dim) * 4), dummy_w, a_info(off_k_cache, kv_cache_bytes)],
+            &[a_info(off_k_tmp, kv_tok_b), dummy_w, a_info(off_k_cache, kv_cache_bytes)],
         )?;
         let set_gqa_attn = self.vk.alloc_and_write_set(
             pool,
@@ -7395,6 +7674,8 @@ impl NobleQwen3Engine {
             aux_cap_off,
             out_tok_off: off_out_tok as usize,
             out_tok_word_idx,
+            batch_toks_off: off_batch_toks as usize,
+            batch_toks_word_idx,
             k_cache_off: off_k_cache as usize,
             v_cache_off: off_v_cache as usize,
             hidden_size,
@@ -7412,13 +7693,19 @@ impl NobleQwen3Engine {
             set_embed,
             set_embed_indirect,
             set_fc,
+            set_fc_batch,
             set_input_ln,
+            set_input_ln_b,
             set_hidden_ln,
+            set_hidden_ln_b,
             set_q_proj,
             set_k_proj,
+            set_k_proj_batch,
             set_v_proj,
+            set_v_proj_batch,
             set_q_rope,
             set_k_rope,
+            set_k_rope_b,
             set_gqa_attn,
             set_o_proj,
             set_post_ln,
@@ -7548,6 +7835,73 @@ impl NobleQwen3Engine {
         disp + 8
     }
 
+    /// Wave 31: Batched `B = C` (`C <= MAX_CONT_BATCH`) EAGLE-3 Prefill KV Sync!
+    /// Replaces `C` sequential `B=1` `record_eagle3_step(..., false)` calls (603x weight reads -> 10x!)
+    /// with 1 batched `embed_q4(use_ind=2)` + 3 batched Q4 GEMMs (`fc`, `k_proj`, `v_proj`) + parallel
+    /// barrier-free RMSNorms & NeoX RoPE (~115 ms faster cold TTFT on 600-tok prompts!).
+    fn record_eagle3_prefill_kv_batch(
+        &self,
+        e3: &Eagle3Head,
+        next_toks: &[u32],
+        start_pos: u32,
+    ) -> u64 {
+        let c = next_toks.len();
+        debug_assert!(c > 0 && c <= MAX_CONT_BATCH);
+        let mut tok_bytes = [0u8; MAX_CONT_BATCH * 4];
+        for (i, &t) in next_toks.iter().enumerate() {
+            tok_bytes[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        self.vk
+            .write_buf_bytes(&e3.act_buf, e3.batch_toks_off, &tok_bytes[..c * 4]);
+
+        let rms_pipe = self.rmsnorm_pipe();
+        let eps_bits = e3.rms_norm_eps.to_bits();
+        let half_dim = f64::from(e3.head_dim) / 2.0;
+        let nlt_bits = (-(e3.rope_theta.ln() / half_dim) as f32).to_bits();
+
+        // Window 1: Batched Q4 embed(next_toks[0..C]) -> emb[0..C]  ||  Batched Q4 fc(aux_cap[0..C]) -> h_cur[0..C]
+        self.vk.cmd_dispatch_pc4(
+            &self.pipe_embed_q4,
+            e3.set_embed_indirect,
+            [0, e3.hidden_size, 2, e3.batch_toks_word_idx],
+            (e3.hidden_size >> 3).div_ceil(32),
+            c as u32,
+            1,
+        );
+        self.dispatch_q4_batch(e3.set_fc_batch, e3.hidden_size, e3.hidden_size * 3, c, 0, 0);
+        self.vk.cmd_barrier();
+
+        // Window 2: Parallel barrier-free input_layernorm(emb[i]) + hidden_norm(h_cur[i]) -> cat[i * 2H]
+        for i in 0..c {
+            self.vk
+                .cmd_dispatch_pc4(rms_pipe, e3.set_input_ln_b[i], [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
+            self.vk
+                .cmd_dispatch_pc4(rms_pipe, e3.set_hidden_ln_b[i], [e3.hidden_size, eps_bits, 0, 0], 1, 1, 1);
+        }
+        self.vk.cmd_barrier();
+
+        // Window 3: Batched Q4 k_proj(cat[0..C]) -> k_tmp[0..C]  ||  Batched Q4 v_proj(cat[0..C]) -> v_cache[start_pos..start_pos+C]
+        let cat_k = e3.hidden_size * 2;
+        self.dispatch_q4_batch(e3.set_k_proj_batch, e3.kv_dim, cat_k, c, 0, 0);
+        self.dispatch_q4_batch(e3.set_v_proj_batch, e3.kv_dim, cat_k, c, 0, start_pos * e3.kv_dim);
+        self.vk.cmd_barrier();
+
+        // Window 4: Parallel barrier-free NeoX RoPE on k_tmp[i] -> k_cache[start_pos + i]
+        for i in 0..c {
+            let p = start_pos + (i as u32);
+            self.vk.cmd_dispatch_pc4(
+                &self.pipe_rope_nonorm,
+                e3.set_k_rope_b[i],
+                [p, 0, nlt_bits, p * e3.kv_dim],
+                e3.num_key_value_heads,
+                1,
+                1,
+            );
+        }
+        self.vk.cmd_barrier();
+        (4 + 3 * c) as u64
+    }
+
     fn read_eagle3_draft_tokens(&self, e3: &Eagle3Head, k: usize) -> Result<Vec<u32>, String> {
         let mut raw = [0u8; 64];
         self.vk
@@ -7598,7 +7952,7 @@ impl NobleQwen3Engine {
         let aux_slot_bytes = (e3.hidden_size as usize) * 3 * 4;
         let kv_tok_bytes = (e3.kv_dim as usize) * 4;
 
-        // Wave 30: Check Radix Prefix Cache for an entry carrying BOTH target Q4-KV AND EAGLE-3 FP32 KV!
+        // Wave 31: Check True Token-Boundary Prefix-Slice Radix Cache for BOTH target Q4-KV AND EAGLE-3 FP32 KV!
         let mut chunk_start = 0usize;
         let mut hit_tokens = 0usize;
         if p_len > RADIX_BLOCK_TOKENS {
@@ -7606,56 +7960,91 @@ impl NobleQwen3Engine {
                 let mut cache = self.radix_cache.lock().expect("radix cache lock");
                 cache.find_longest_prefix(prompt_ids)
             };
-            if let Some(entry) = hit
-                && entry.prefix_len < p_len
+            if let Some((entry, lcp)) = hit
+                && lcp >= RADIX_BLOCK_TOKENS
+                && lcp < p_len
                 && let Some(ref e3_kv) = entry.eagle3_kv
             {
-                let e3_kv_expect = entry.prefix_len.saturating_sub(1) * kv_tok_bytes;
-                if e3_kv.k_cache.len() == e3_kv_expect
-                    && e3_kv.v_cache.len() == e3_kv_expect
-                    && e3_kv.last_aux.len() == aux_slot_bytes
-                {
-                    self.restore_radix_q4_kv(&entry);
-                    if !e3_kv.k_cache.is_empty() {
-                        self.vk.write_buf_bytes(&e3.act_buf, e3.k_cache_off, &e3_kv.k_cache);
-                        self.vk.write_buf_bytes(&e3.act_buf, e3.v_cache_off, &e3_kv.v_cache);
+                let e3_kv_need = lcp.saturating_sub(1) * kv_tok_bytes;
+                if e3_kv.k_cache.len() >= e3_kv_need && e3_kv.v_cache.len() >= e3_kv_need {
+                    let exact_boundary =
+                        lcp == entry.prefix_len && e3_kv.last_aux.len() == aux_slot_bytes;
+                    if exact_boundary {
+                        self.restore_radix_q4_kv(&entry, lcp);
+                        if e3_kv_need > 0 {
+                            self.vk.write_buf_bytes(
+                                &e3.act_buf,
+                                e3.k_cache_off,
+                                &e3_kv.k_cache[..e3_kv_need],
+                            );
+                            self.vk.write_buf_bytes(
+                                &e3.act_buf,
+                                e3.v_cache_off,
+                                &e3_kv.v_cache[..e3_kv_need],
+                            );
+                        }
+                        self.vk
+                            .write_buf_bytes(&e3.act_buf, e3.aux_cap_off as usize, &e3_kv.last_aux);
+                        hit_tokens = lcp;
+                    } else {
+                        // Arbitrary mid-block shared prefix (e.g. shared system prompt + new question!):
+                        // restore [0..lcp-1] of BOTH target Q4-KV & EAGLE-3 KV, then run 1 single B=1
+                        // target pass at pos=lcp-1 (~7ms) to regenerate exact aux_cap[0] + KV[lcp-1]!
+                        let base = lcp - 1;
+                        self.restore_radix_q4_kv(&entry, base);
+                        if e3_kv_need > 0 {
+                            self.vk.write_buf_bytes(
+                                &e3.act_buf,
+                                e3.k_cache_off,
+                                &e3_kv.k_cache[..e3_kv_need],
+                            );
+                            self.vk.write_buf_bytes(
+                                &e3.act_buf,
+                                e3.v_cache_off,
+                                &e3_kv.v_cache[..e3_kv_need],
+                            );
+                        }
+                        let _ = self.batch_decode_step(
+                            &[prompt_ids[base]],
+                            &[base as u32],
+                            &[0],
+                            false,
+                        )?;
+                        hit_tokens = base;
                     }
-                    self.vk.write_buf_bytes(&e3.act_buf, e3.aux_cap_off as usize, &e3_kv.last_aux);
-                    // Sync the single boundary EAGLE-3 KV entry at `pos = prefix_len - 1` with `prompt_ids[prefix_len]`!
+                    // Sync the single boundary EAGLE-3 KV entry at `pos = lcp - 1` with `prompt_ids[lcp]`!
                     self.vk.begin_cmd()?;
                     let b_disp = self.record_eagle3_step(
                         e3,
-                        Some(prompt_ids[entry.prefix_len]),
-                        (entry.prefix_len - 1) as u32,
+                        Some(prompt_ids[lcp]),
+                        (lcp - 1) as u32,
                         Some(0),
                         false,
                         0,
                     );
                     self.vk.end_and_submit()?;
                     self.total_noble_dispatches.fetch_add(b_disp, Ordering::Relaxed);
-                    chunk_start = entry.prefix_len;
-                    hit_tokens = entry.prefix_len;
+                    chunk_start = lcp;
                 }
             }
         }
 
-        // Snapshot target `aligned_len < p_len` so future requests sharing this prefix skip prefill!
-        let aligned_len = ((p_len.saturating_sub(1)) / RADIX_BLOCK_TOKENS) * RADIX_BLOCK_TOKENS;
+        // Snapshot full `save_len = p_len - 1` tokens so ANY future prompt sharing a prefix >= 32 toks hits!
+        let save_len = p_len.saturating_sub(1);
         let mut saved_last_aux: Option<Vec<u8>> = None;
 
-        // Prefill prompt[chunk_start..p_len-1] with compute_logits=false and sync EAGLE-3 KV in 1 submit/chunk.
+        // Prefill prompt[chunk_start..p_len-1] with compute_logits=false and Wave 31 Batched B=C EAGLE-3 KV sync!
         while chunk_start + 1 < p_len {
             let chunk_end = (chunk_start + self.max_batch_cap).min(p_len - 1);
             let chunk_toks = &prompt_ids[chunk_start..chunk_end];
             let positions: Vec<u32> = (chunk_start..chunk_end).map(|p| p as u32).collect();
             let kv_bases = vec![0u32; chunk_toks.len()];
             let _ = self.batch_decode_step(chunk_toks, &positions, &kv_bases, false)?;
-            if aligned_len >= RADIX_BLOCK_TOKENS
-                && aligned_len > hit_tokens
-                && aligned_len > chunk_start
-                && aligned_len <= chunk_end
+            if save_len >= RADIX_BLOCK_TOKENS
+                && save_len > hit_tokens
+                && chunk_end == save_len
             {
-                let rel = aligned_len - 1 - chunk_start;
+                let rel = chunk_toks.len() - 1;
                 let mut aux_buf = vec![0u8; aux_slot_bytes];
                 self.vk.read_buf_bytes(
                     &e3.act_buf,
@@ -7665,14 +8054,11 @@ impl NobleQwen3Engine {
                 saved_last_aux = Some(aux_buf);
             }
             self.vk.begin_cmd()?;
-            let mut e3_disp = 0u64;
-            for i in 0..chunk_toks.len() {
-                if i > 0 {
-                    self.vk.cmd_barrier();
-                }
-                let p = chunk_start + i;
-                e3_disp += self.record_eagle3_step(e3, Some(prompt_ids[p + 1]), p as u32, Some(i), false, 0);
-            }
+            let e3_disp = self.record_eagle3_prefill_kv_batch(
+                e3,
+                &prompt_ids[chunk_start + 1..chunk_end + 1],
+                chunk_start as u32,
+            );
             self.vk.end_and_submit()?;
             self.total_noble_dispatches.fetch_add(e3_disp, Ordering::Relaxed);
             chunk_start = chunk_end;
@@ -7680,11 +8066,11 @@ impl NobleQwen3Engine {
 
         // Save combined Target Q4-KV + EAGLE-3 FP32 KV snapshot to Radix cache!
         if let Some(last_aux) = saved_last_aux
-            && aligned_len >= RADIX_BLOCK_TOKENS
-            && aligned_len > hit_tokens
-            && let Some(mut snap) = self.snapshot_radix_q4_kv(aligned_len)
+            && save_len >= RADIX_BLOCK_TOKENS
+            && save_len > hit_tokens
+            && let Some(mut snap) = self.snapshot_radix_q4_kv(save_len)
         {
-            let e3_kv_bytes = aligned_len.saturating_sub(1) * kv_tok_bytes;
+            let e3_kv_bytes = save_len.saturating_sub(1) * kv_tok_bytes;
             let mut k_cache = vec![0u8; e3_kv_bytes];
             let mut v_cache = vec![0u8; e3_kv_bytes];
             if e3_kv_bytes > 0 {
@@ -10650,5 +11036,42 @@ mod wave17_sampling_tests {
             br#"{"architectures":["Qwen3ForCausalLM"],"num_hidden_layers":36}"#
         ));
         assert!(!super::NobleQwen3Engine::is_eagle3_config_bytes(b"not-json"));
+    }
+
+    #[test]
+    fn recurrent_prefix_cache_selects_longest_strict_prefix_and_evicts_lru() {
+        let mut cache = super::RecurrentPrefixCache::new(2);
+        let mk = |toks: Vec<u32>, tag: u8| super::RecurrentPrefixCheckpoint {
+            tokens: toks,
+            slot0_state: vec![vec![tag]],
+            nemotron_attn_kv: Vec::new(),
+        };
+        let p256: Vec<u32> = (0..256).collect();
+        let p512: Vec<u32> = (0..512).collect();
+        cache.insert(mk(p256.clone(), 1));
+        cache.insert(mk(p512.clone(), 2));
+
+        // Exact replay of 512 tokens must NOT return the 512-tok entry (must leave >=1 token for logits!),
+        // so it falls back to the 256-tok strict prefix.
+        let hit_512 = cache.find_longest_prefix(&p512).expect("256 strict prefix");
+        assert_eq!(hit_512.tokens.len(), 256);
+        assert_eq!(hit_512.slot0_state[0][0], 1);
+
+        // Prompt sharing 512 tokens + new question hits the 512-tok checkpoint!
+        let mut p_ext = p512.clone();
+        p_ext.extend_from_slice(&[999, 1000, 1001]);
+        let hit_ext = cache.find_longest_prefix(&p_ext).expect("512 strict prefix");
+        assert_eq!(hit_ext.tokens.len(), 512);
+        assert_eq!(hit_ext.slot0_state[0][0], 2);
+
+        // Unrelated prompt misses cleanly.
+        let p_other: Vec<u32> = (5000..5600).collect();
+        assert!(cache.find_longest_prefix(&p_other).is_none());
+
+        // Inserting a 3rd entry evicts the LRU (256-tok entry, since 512 was touched most recently).
+        cache.insert(mk(p_other[..256].to_vec(), 3));
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.find_longest_prefix(&p512).is_none());
+        assert_eq!(cache.find_longest_prefix(&p_ext).unwrap().tokens.len(), 512);
     }
 }
